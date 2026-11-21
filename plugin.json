@@ -1,0 +1,14 @@
+{
+  "name": "codex-executor",
+  "displayName": "Codex Executor",
+  "version": "2.0.0",
+  "logo": "assets/logo.svg",
+  "author": "CraftOldWang",
+  "repository": "https://github.com/CraftOldWang/antigravity-codex-executor",
+  "description": "Use Antigravity for planning and discussion, configure Codex (model, thinking effort, subagents) in the side panel, and delegate code execution and live monitoring to local Codex CLI via MCP.",
+  "suggestedPrompts": [
+    "先分析需求并制定实现计划，确认后交给 Codex 执行",
+    "查看当前可用的 Codex 模型、面板默认配置与子代理状态",
+    "让 Codex 审查当前仓库未提交的改动"
+  ]
+}

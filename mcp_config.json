@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "codex-executor": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server/codex-mcp-server.mjs"
+      ],
+      "env": {
+        "CODEX_DEFAULT_SANDBOX": "workspace-write"
+      }
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "Codex Executor",
+  "description": "Configure Codex model (e.g. Astra6.2), thinking effort, and subagent policy, and watch live Codex execution progress.",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "Codex Executor",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Codex Executor"
+      }
+    ]
+  }
+}

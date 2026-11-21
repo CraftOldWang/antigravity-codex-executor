@@ -1,0 +1,694 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex Executor</title>
+<script src="/preload.js"></script>
+<style>
+  :root {
+    --fg: var(--foreground, #e5e7eb);
+    --dim: var(--muted-foreground, #9ca3af);
+    --line: var(--border, rgba(148, 163, 184, 0.22));
+    --card: color-mix(in srgb, var(--fg) 4%, transparent);
+    --card-2: color-mix(in srgb, var(--fg) 7%, transparent);
+    --accent: #4c8df6;
+    --ok: #81c995;
+    --warn: #f9ab00;
+    --err: #f28b82;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    color: var(--fg);
+    font: 12.5px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+  ::-webkit-scrollbar-button { display: none; }
+  ::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--dim) 30%, transparent);
+    border: 3px solid transparent;
+    border-radius: 999px;
+    background-clip: padding-box;
+  }
+  ::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(--dim) 55%, transparent); }
+
+  main { padding: 12px 14px 20px; display: flex; flex-direction: column; gap: 12px; }
+  .dim { color: var(--dim); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+  .header { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .title-row { display: flex; align-items: center; gap: 7px; font-size: 14px; font-weight: 600; }
+  .subtitle { font-size: 11px; color: var(--dim); margin-top: 2px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); flex: none; }
+  .dot.on { background: var(--ok); }
+  .dot.pulse { background: var(--ok); animation: pulse 1.4s infinite; }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.45; transform: scale(0.85); }
+  }
+
+  button, select, input, textarea {
+    font: inherit;
+    color: var(--fg);
+    background: transparent;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+  button {
+    cursor: pointer;
+    padding: 4px 9px;
+    font-size: 11.5px;
+    color: var(--dim);
+    white-space: nowrap;
+  }
+  button:hover { color: var(--fg); border-color: var(--dim); }
+  button.primary {
+    color: #fff;
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger {
+    color: var(--err);
+    border-color: color-mix(in srgb, var(--err) 45%, transparent);
+  }
+  button.danger:hover {
+    background: color-mix(in srgb, var(--err) 12%, transparent);
+  }
+
+  select, input, textarea {
+    width: 100%;
+    padding: 5px 8px;
+    font-size: 12px;
+    background: color-mix(in srgb, var(--fg) 3%, transparent);
+  }
+  select option {
+    background: #1e222a;
+    color: #e5e7eb;
+  }
+  input:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+
+  .card {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--card);
+    padding: 10px 12px;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .card-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--dim);
+  }
+  .saved-badge {
+    font-size: 11px;
+    color: var(--ok);
+    opacity: 0;
+    transition: opacity 0.2s ease;
+  }
+  .saved-badge.show { opacity: 1; }
+  .error-banner {
+    font-size: 11.5px;
+    color: var(--err);
+    margin-bottom: 8px;
+    display: none;
+  }
+  .error-banner.show { display: block; }
+
+  .field { margin-bottom: 9px; }
+  .field:last-child { margin-bottom: 0; }
+  .label {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11.5px;
+    color: var(--dim);
+    margin-bottom: 4px;
+  }
+  .inline-row { display: flex; gap: 6px; align-items: center; }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+
+  .pills { display: flex; flex-wrap: wrap; gap: 5px; }
+  .pill {
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    border: 1px solid var(--line);
+    color: var(--dim);
+    background: transparent;
+  }
+  .pill.active {
+    color: #fff;
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+  .chip {
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--card-2);
+    border: 1px solid var(--line);
+    color: var(--dim);
+  }
+
+  details { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
+  summary { cursor: pointer; font-size: 11.5px; color: var(--dim); user-select: none; }
+  summary:hover { color: var(--fg); }
+
+  .jobs-list { display: flex; flex-direction: column; gap: 9px; }
+  .job {
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 9px 10px;
+    background: color-mix(in srgb, var(--fg) 2%, transparent);
+  }
+  .job-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 5px;
+  }
+  .job-status { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 11.5px; }
+  .badge {
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    text-transform: uppercase;
+  }
+  .badge.running { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+  .badge.completed { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+  .badge.failed { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, transparent); }
+  .badge.cancelled { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+
+  .job-prompt {
+    font-size: 12px;
+    margin: 5px 0;
+    word-break: break-word;
+  }
+  .job-cwd {
+    font-size: 11px;
+    color: var(--dim);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .timeline {
+    margin-top: 7px;
+    padding-left: 8px;
+    border-left: 2px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 180px;
+    overflow-y: auto;
+  }
+  .ev { font-size: 11.5px; word-break: break-word; }
+  .ev-tag {
+    font-size: 10px;
+    color: var(--dim);
+    text-transform: uppercase;
+    margin-right: 5px;
+  }
+  .ev.err { color: var(--err); }
+
+  .summary-box {
+    margin-top: 7px;
+    padding: 7px 8px;
+    border-radius: 6px;
+    background: var(--card-2);
+    font-size: 11.5px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 200px;
+    overflow-y: auto;
+  }
+  .files-box {
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--dim);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .session-bar {
+    margin-top: 7px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+  }
+  .empty {
+    text-align: center;
+    color: var(--dim);
+    padding: 20px 8px;
+    font-size: 12px;
+  }
+</style>
+</head>
+<body>
+<main>
+  <div class="header">
+    <div>
+      <div class="title-row"><span id="live-dot" class="dot on"></span><span>Codex Executor</span></div>
+      <div class="subtitle">独立插件配置 · 不会修改 ~/.codex/config.toml</div>
+    </div>
+    <button id="btn-refresh" title="立即刷新">刷新</button>
+  </div>
+
+  <section id="config-card" class="card">
+    <div class="card-head">
+      <span class="card-title">执行参数面板</span>
+      <span id="saved-badge" class="saved-badge">已保存</span>
+    </div>
+    <div id="cfg-error" class="error-banner"></div>
+
+    <div class="field">
+      <div class="label">
+        <span>模型 (Model)</span>
+        <span id="codex-default-model" class="mono"></span>
+      </div>
+      <select id="cfg-model"></select>
+      <div class="inline-row" style="margin-top:5px;">
+        <input id="cfg-custom-model" type="text" placeholder="自定义模型名，如 Astra6.2">
+        <button id="btn-add-model" class="primary">添加并使用</button>
+      </div>
+    </div>
+
+    <div class="field">
+      <div class="label">
+        <span>Thinking Effort（推理强度）</span>
+        <span id="codex-default-effort" class="mono"></span>
+      </div>
+      <div id="effort-pills" class="pills"></div>
+    </div>
+
+    <div class="field">
+      <div class="label"><span>子代理策略 (Subagents)</span></div>
+      <select id="cfg-subagent">
+        <option value="auto">开启子代理 · Codex 自主决定 (auto)</option>
+        <option value="prefer">积极拆分子代理并行 (prefer)</option>
+        <option value="off">禁用子代理 · 单线程 (off)</option>
+        <option value="default">跟随 ~/.codex 默认 (default)</option>
+      </select>
+      <div id="subagents-list" class="chips"></div>
+    </div>
+
+    <div class="field two-col">
+      <div>
+        <div class="label"><span>最大并发线程</span></div>
+        <select id="cfg-threads">
+          <option value="0">默认</option>
+          <option value="2">2</option>
+          <option value="4">4</option>
+          <option value="6">6</option>
+          <option value="8">8</option>
+          <option value="12">12</option>
+        </select>
+      </div>
+      <div>
+        <div class="label"><span>默认沙箱 (Sandbox)</span></div>
+        <select id="cfg-sandbox">
+          <option value="workspace-write">workspace-write</option>
+          <option value="read-only">read-only</option>
+          <option value="danger-full-access">danger-full-access</option>
+        </select>
+      </div>
+    </div>
+
+    <details>
+      <summary>高级选项（Profile / 附加 -c 配置）</summary>
+      <div class="field" style="margin-top:8px;">
+        <div class="label"><span>Profile (-p)</span></div>
+        <input id="cfg-profile" type="text" placeholder="留空表示不使用 profile">
+      </div>
+      <div class="field">
+        <div class="label"><span>附加 -c key=value（每行一条）</span></div>
+        <textarea id="cfg-extra" rows="2" placeholder="例如: web_search=true"></textarea>
+      </div>
+      <div style="display:flex;justify-content:flex-end;">
+        <button id="btn-save-advanced">保存高级选项</button>
+      </div>
+    </details>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <span id="jobs-title" class="card-title">实时执行监控</span>
+      <button id="btn-clear-jobs">清理已完成</button>
+    </div>
+    <div id="jobs-container">
+      <p class="empty">加载中…</p>
+    </div>
+  </section>
+</main>
+
+<script>
+(() => {
+  const POLL_MS = 1500;
+  const doFetch = (window.sidecar && window.sidecar.fetch) || fetch;
+  const EFFORTS = [
+    { value: '', label: '默认' },
+    { value: 'minimal', label: 'minimal' },
+    { value: 'low', label: 'low' },
+    { value: 'medium', label: 'medium' },
+    { value: 'high', label: 'high' },
+    { value: 'xhigh', label: 'xhigh' },
+  ];
+
+  const configCard = document.getElementById('config-card');
+  const liveDot = document.getElementById('live-dot');
+  const savedBadge = document.getElementById('saved-badge');
+  const cfgError = document.getElementById('cfg-error');
+  const selModel = document.getElementById('cfg-model');
+  const inpCustomModel = document.getElementById('cfg-custom-model');
+  const btnAddModel = document.getElementById('btn-add-model');
+  const effortPills = document.getElementById('effort-pills');
+  const selSubagent = document.getElementById('cfg-subagent');
+  const subagentsList = document.getElementById('subagents-list');
+  const selThreads = document.getElementById('cfg-threads');
+  const selSandbox = document.getElementById('cfg-sandbox');
+  const inpProfile = document.getElementById('cfg-profile');
+  const txtExtra = document.getElementById('cfg-extra');
+  const btnSaveAdvanced = document.getElementById('btn-save-advanced');
+  const btnRefresh = document.getElementById('btn-refresh');
+  const btnClearJobs = document.getElementById('btn-clear-jobs');
+  const jobsTitle = document.getElementById('jobs-title');
+  const jobsContainer = document.getElementById('jobs-container');
+  const defModelHint = document.getElementById('codex-default-model');
+  const defEffortHint = document.getElementById('codex-default-effort');
+
+  let lastConfigKey = '';
+  let lastJobsKey = '';
+  let currentSettings = null;
+  let savedTimer = null;
+
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[c]));
+
+  function showSaved() {
+    cfgError.classList.remove('show');
+    savedBadge.classList.add('show');
+    clearTimeout(savedTimer);
+    savedTimer = setTimeout(() => savedBadge.classList.remove('show'), 1500);
+  }
+
+  function showError(msg) {
+    cfgError.textContent = msg;
+    cfgError.classList.add('show');
+  }
+
+  function isEditingConfig() {
+    const active = document.activeElement;
+    return Boolean(active && configCard.contains(active) && ['INPUT', 'SELECT', 'TEXTAREA'].includes(active.tagName));
+  }
+
+  async function savePatch(patch) {
+    try {
+      const qs = new URLSearchParams();
+      for (const [k, v] of Object.entries(patch)) {
+        qs.set(k, v === undefined || v === null ? '' : String(v));
+      }
+      const res = await doFetch(`/api/settings?${qs}`);
+      const data = await res.json();
+      if (!data.ok) {
+        showError(data.error || '保存失败');
+        return;
+      }
+      currentSettings = data.settings;
+      lastConfigKey = '';
+      renderConfig(data.settings, data.codex_local, true);
+      showSaved();
+    } catch (err) {
+      showError(err?.message || '保存配置请求失败');
+    }
+  }
+
+  function renderEffortPills(activeEffort) {
+    effortPills.innerHTML = EFFORTS.map((item) => {
+      const cls = item.value === (activeEffort || '') ? 'pill active' : 'pill';
+      return `<button type="button" class="${cls}" data-effort="${esc(item.value)}">${esc(item.label)}</button>`;
+    }).join('');
+    effortPills.querySelectorAll('button[data-effort]').forEach((btn) => {
+      btn.addEventListener('click', () => savePatch({ reasoning_effort: btn.dataset.effort }));
+    });
+  }
+
+  function renderConfig(settings, codexLocal, force = false) {
+    if (!settings) return;
+    const key = JSON.stringify({ settings, codexLocal });
+    if (!force && key === lastConfigKey) return;
+    if (!force && isEditingConfig()) return;
+    lastConfigKey = key;
+    currentSettings = settings;
+
+    const defaults = codexLocal?.config_defaults || {};
+    defModelHint.textContent = defaults.model ? `Codex默认: ${defaults.model}` : '';
+    defEffortHint.textContent = defaults.reasoning_effort ? `Codex默认: ${defaults.reasoning_effort}` : '';
+
+    const models = Array.isArray(codexLocal?.available_models) ? codexLocal.available_models : [];
+    const optionsHtml = [
+      `<option value="">(跟随 Codex 默认${defaults.model ? ': ' + esc(defaults.model) : ''})</option>`,
+      ...models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`),
+    ].join('');
+    selModel.innerHTML = optionsHtml;
+    if (settings.model && !models.includes(settings.model)) {
+      selModel.insertAdjacentHTML('beforeend', `<option value="${esc(settings.model)}">${esc(settings.model)}</option>`);
+    }
+    selModel.value = settings.model || '';
+
+    renderEffortPills(settings.reasoning_effort || '');
+    selSubagent.value = settings.subagent_policy || 'auto';
+    selThreads.value = String(settings.max_threads ?? 0);
+    selSandbox.value = settings.sandbox || 'workspace-write';
+
+    if (document.activeElement !== inpProfile) {
+      inpProfile.value = settings.profile || '';
+    }
+    if (document.activeElement !== txtExtra) {
+      txtExtra.value = settings.extra_config || '';
+    }
+
+    const customAgents = Array.isArray(codexLocal?.custom_subagents) ? codexLocal.custom_subagents : [];
+    if (customAgents.length) {
+      subagentsList.innerHTML = customAgents
+        .map((a) => `<span class="chip" title="${esc(a.description || a.file)}">@${esc(a.name)}${a.model ? ' · ' + esc(a.model) : ''}</span>`)
+        .join('');
+    } else {
+      subagentsList.innerHTML = codexLocal?.config_readable === false
+        ? '<span class="dim" style="font-size:11px;">未检测到 ~/.codex/agents（或当前受限），仍可通过上方策略控制子代理开关</span>'
+        : '<span class="dim" style="font-size:11px;">未配置自定义 ~/.codex/agents/*.toml，将使用 Codex 内置子代理</span>';
+    }
+  }
+
+  function renderEvent(ev) {
+    if (!ev) return '';
+    if (ev.type === 'command_execution') {
+      const codeText = ev.exit_code !== null && ev.exit_code !== undefined ? ` (exit ${ev.exit_code})` : '';
+      return `<div class="ev"><span class="ev-tag">CMD</span><span class="mono">${esc(ev.command)}${esc(codeText)}</span></div>`;
+    }
+    if (ev.type === 'file_change') {
+      const text = Array.isArray(ev.changes) ? ev.changes.join(', ') : String(ev.changes || '');
+      return `<div class="ev"><span class="ev-tag">FILE</span><span class="mono">${esc(text)}</span></div>`;
+    }
+    if (ev.type === 'agent_message') {
+      return `<div class="ev"><span class="ev-tag">MSG</span><span>${esc(ev.text)}</span></div>`;
+    }
+    if (ev.type === 'mcp_tool_call') {
+      return `<div class="ev"><span class="ev-tag">MCP</span><span class="mono">${esc(ev.server || '')}.${esc(ev.tool || '')}</span></div>`;
+    }
+    return `<div class="ev err"><span class="ev-tag">${esc(ev.type || 'ERR')}</span><span>${esc(ev.message || '')}</span></div>`;
+  }
+
+  function renderJobs(jobs) {
+    const key = JSON.stringify(jobs);
+    if (key === lastJobsKey) return;
+    lastJobsKey = key;
+
+    const list = Array.isArray(jobs) ? jobs : [];
+    const runningCount = list.filter((j) => j.status === 'running').length;
+    jobsTitle.textContent = runningCount > 0
+      ? `实时执行监控 (${runningCount} 运行中 / 共 ${list.length})`
+      : `实时执行监控 (${list.length})`;
+
+    if (!list.length) {
+      jobsContainer.innerHTML = '<p class="empty">暂无 Codex 执行记录。<br>向 Antigravity 确认计划后，委派给 Codex 的每一步命令、文件修改和最终摘要都会实时显示在这里。</p>';
+      return;
+    }
+
+    jobsContainer.innerHTML = `<div class="jobs-list">${list.map((job) => {
+      const cfg = job.effective_config || {};
+      const chips = [
+        cfg.model ? `模型: ${cfg.model}` : '',
+        cfg.reasoning_effort ? `推理: ${cfg.reasoning_effort}` : '',
+        cfg.subagent_policy ? `子代理: ${cfg.subagent_policy}` : '',
+        cfg.max_threads > 0 ? `线程: ${cfg.max_threads}` : '',
+        cfg.sandbox ? `沙箱: ${cfg.sandbox}` : '',
+      ].filter(Boolean);
+
+      const eventsHtml = Array.isArray(job.recent_events) && job.recent_events.length
+        ? `<div class="timeline">${job.recent_events.map(renderEvent).join('')}</div>`
+        : '';
+
+      const diffLines = Array.isArray(job.changed_files) && job.changed_files.length
+        ? `<div class="files-box mono">变更文件:\n${esc(job.changed_files.join('\n'))}${job.git_diff_stat ? '\n\n' + esc(job.git_diff_stat) : ''}</div>`
+        : '';
+
+      const summaryHtml = job.summary
+        ? `<div class="summary-box">${esc(job.summary)}</div>`
+        : '';
+
+      const errHtml = job.stderr_tail
+        ? `<div class="summary-box mono" style="color:var(--err);">${esc(job.stderr_tail)}</div>`
+        : '';
+
+      const cancelBtn = job.status === 'running'
+        ? `<button type="button" class="danger btn-cancel" data-job-id="${esc(job.job_id)}">终止任务</button>`
+        : '';
+
+      const resumeHtml = job.session_id
+        ? `<div class="session-bar">
+            <span class="mono dim" title="${esc(job.session_id)}">session: ${esc(job.session_id.slice(0, 18))}${job.session_id.length > 18 ? '…' : ''}</span>
+            <button type="button" class="btn-copy-resume" data-cmd="${esc(job.resume_command || `codex resume ${job.session_id}`)}">复制 codex resume</button>
+           </div>`
+        : '';
+
+      return `
+        <article class="job">
+          <div class="job-top">
+            <div class="job-status">
+              <span class="dot ${job.status === 'running' ? 'pulse' : ''}"></span>
+              <span class="badge ${esc(job.status)}">${esc(job.status)}</span>
+              <span class="dim mono">${esc(job.kind || 'exec')} · ${esc(job.elapsed_seconds ?? 0)}s</span>
+            </div>
+            ${cancelBtn}
+          </div>
+          <div class="job-cwd mono" title="${esc(job.cwd)}">${esc(job.cwd)}</div>
+          ${job.prompt_preview ? `<div class="job-prompt">${esc(job.prompt_preview)}</div>` : ''}
+          <div class="chips">${chips.map((c) => `<span class="chip">${esc(c)}</span>`).join('')}</div>
+          ${eventsHtml}
+          ${summaryHtml}
+          ${diffLines}
+          ${errHtml}
+          ${resumeHtml}
+        </article>
+      `;
+    }).join('')}</div>`;
+
+    jobsContainer.querySelectorAll('.btn-cancel').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const jobId = btn.dataset.jobId;
+        btn.disabled = true;
+        btn.textContent = '终止中…';
+        try {
+          await doFetch(`/api/job-action?${new URLSearchParams({ action: 'cancel', job_id: jobId })}`);
+          lastJobsKey = '';
+          await refresh();
+        } catch {}
+      });
+    });
+
+    jobsContainer.querySelectorAll('.btn-copy-resume').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const cmd = btn.dataset.cmd || '';
+        try {
+          await navigator.clipboard.writeText(cmd);
+        } catch {
+          const ta = document.createElement('textarea');
+          ta.value = cmd;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }
+        const prev = btn.textContent;
+        btn.textContent = '已复制';
+        setTimeout(() => { btn.textContent = prev; }, 1400);
+      });
+    });
+  }
+
+  async function refresh() {
+    if (document.hidden) return;
+    try {
+      const res = await doFetch('/api/state');
+      const data = await res.json();
+      if (!data.ok) {
+        liveDot.classList.remove('on');
+        return;
+      }
+      liveDot.classList.add('on');
+      renderConfig(data.settings, data.codex_local, false);
+      renderJobs(data.jobs);
+    } catch {
+      liveDot.classList.remove('on');
+    }
+  }
+
+  selModel.addEventListener('change', () => savePatch({ model: selModel.value }));
+  btnAddModel.addEventListener('click', () => {
+    const val = inpCustomModel.value.trim();
+    if (!val) return;
+    inpCustomModel.value = '';
+    savePatch({ add_custom_model: val, model: val });
+  });
+  inpCustomModel.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      btnAddModel.click();
+    }
+  });
+  selSubagent.addEventListener('change', () => savePatch({ subagent_policy: selSubagent.value }));
+  selThreads.addEventListener('change', () => savePatch({ max_threads: selThreads.value }));
+  selSandbox.addEventListener('change', () => savePatch({ sandbox: selSandbox.value }));
+  btnSaveAdvanced.addEventListener('click', () => {
+    savePatch({
+      profile: inpProfile.value.trim(),
+      extra_config: txtExtra.value.trim(),
+    });
+  });
+  btnRefresh.addEventListener('click', () => {
+    lastConfigKey = '';
+    lastJobsKey = '';
+    refresh();
+  });
+  btnClearJobs.addEventListener('click', async () => {
+    try {
+      await doFetch('/api/job-action?action=clear');
+      lastJobsKey = '';
+      await refresh();
+    } catch {}
+  });
+
+  document.addEventListener('visibilitychange', refresh);
+  refresh();
+  setInterval(refresh, POLL_MS);
+})();
+</script>
+</body>
+</html>
