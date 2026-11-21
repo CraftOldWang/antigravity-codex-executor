@@ -25,6 +25,7 @@ import {
   readJobSnapshot,
   readPluginSettings,
   requestJobCancel,
+  resolveConversationId,
   savePluginSettings,
   writeJobSnapshot,
 } from "./codex-shared.mjs";
@@ -328,6 +329,7 @@ function buildDiskSnapshot(job) {
   const elapsed_seconds = Math.round(((endTs - job.started_at) / 1000) * 10) / 10;
   return {
     job_id: job.job_id,
+    conversation_id: job.conversation_id || null,
     pid: job.pid || null,
     kind: job.kind,
     cwd: job.cwd,
@@ -430,13 +432,23 @@ function processJsonlLine(job, rawLine) {
   return updated;
 }
 
-function startCodexJob({ kind, cwd, args, stdinPrompt, lastMsgFile, effectiveConfig, promptPreview }) {
+function startCodexJob({
+  kind,
+  cwd,
+  args,
+  stdinPrompt,
+  lastMsgFile,
+  effectiveConfig,
+  promptPreview,
+  conversationId,
+}) {
   evictOldMemoryJobs();
   const resolved = resolveCodexCommand();
   const jobId = crypto.randomBytes(6).toString("hex");
 
   const job = {
     job_id: jobId,
+    conversation_id: conversationId || null,
     pid: null,
     kind,
     cwd,
@@ -605,6 +617,7 @@ function formatJobResponse(snapshotSource) {
   const base = {
     status: snapshotSource.status,
     job_id: snapshotSource.job_id,
+    conversation_id: snapshotSource.conversation_id || null,
     kind: snapshotSource.kind,
     cwd: snapshotSource.cwd,
     session_id: snapshotSource.session_id || null,
@@ -843,6 +856,11 @@ const TOOLS = [
           type: "number",
           description: "Max seconds to wait before returning running status (0-600, default 180).",
         },
+        conversation_id: {
+          type: "string",
+          description:
+            "Current Antigravity Conversation ID (UUID from <user_information>), used to filter the Sidecar live monitor to the current session.",
+        },
       },
       required: ["cwd"],
       additionalProperties: false,
@@ -974,8 +992,9 @@ function buildConfigArgs(effective) {
   return flags;
 }
 
-async function handleCodex(args, progressToken) {
+async function handleCodex(args, progressToken, meta) {
   const cwd = validateCwd(args?.cwd);
+  const conversationId = resolveConversationId(args?.conversation_id, meta);
   const mode = args?.mode === "review" ? "review" : "exec";
   const sessionId = typeof args?.session_id === "string" ? args.session_id.trim() : "";
   const promptText = typeof args?.prompt === "string" ? args.prompt.trim() : "";
@@ -1114,6 +1133,7 @@ async function handleCodex(args, progressToken) {
       profile: effective.profile || "",
     },
     promptPreview: promptText || (planContent ? `[plan_file] ${planContent}` : `[review] ${args?.review_target || "uncommitted"}`),
+    conversationId,
   });
 
   const snapshot = await waitForJob(job, args?.wait_seconds, progressToken);
@@ -1235,11 +1255,12 @@ async function handleCodexInfo(args) {
 async function dispatchToolCall(params) {
   const name = params?.name;
   const args = params?.arguments ?? {};
-  const progressToken = params?._meta?.progressToken;
+  const meta = params?._meta;
+  const progressToken = meta?.progressToken;
 
   switch (name) {
     case "codex":
-      return handleCodex(args, progressToken);
+      return handleCodex(args, progressToken, meta);
     case "codex_job":
       return handleCodexJob(args, progressToken);
     case "codex_info":

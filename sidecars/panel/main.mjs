@@ -35,13 +35,18 @@ app.page("/", () => {
 
 app.api(
   "/api/state",
-  () => {
+  (data) => {
     try {
+      const activeConversationId =
+        (typeof data?.conversationId === "string" && data.conversationId.trim()) ||
+        app.config?.conversationId ||
+        "";
       return {
         ok: true,
+        active_conversation_id: activeConversationId,
         settings: readPluginSettings(),
         codex_local: inspectCodexEnvironment(),
-        jobs: listJobSnapshots(15),
+        jobs: listJobSnapshots(30),
         updated_at: new Date().toISOString(),
       };
     } catch (err) {
@@ -89,7 +94,8 @@ app.api(
         return { ok: true, job };
       }
       if (action === "clear") {
-        clearFinishedJobs();
+        const convId = typeof data?.conversation_id === "string" ? data.conversation_id.trim() : "";
+        clearFinishedJobs(convId);
         return { ok: true };
       }
       return { ok: false, error: "unknown action" };

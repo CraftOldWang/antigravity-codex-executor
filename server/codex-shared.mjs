@@ -20,6 +20,8 @@ export const DATA_DIR = process.env.CODEX_EXECUTOR_DATA_DIR
 export const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
 export const JOBS_DIR = path.join(DATA_DIR, "jobs");
 export const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+export const GEMINI_DIR = process.env.ANTIGRAVITY_GEMINI_DIR || path.join(os.homedir(), ".gemini");
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const VALID_SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
 export const VALID_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"];
@@ -498,17 +500,70 @@ export function readJobSnapshot(jobId) {
   }
 }
 
-export function listJobSnapshots(limit = 20) {
+export function detectActiveConversationId() {
+  let bestId = "";
+  let bestMtime = 0;
+
+  try {
+    const convDir = path.join(GEMINI_DIR, "antigravity", "conversations");
+    if (fs.existsSync(convDir)) {
+      for (const entry of fs.readdirSync(convDir)) {
+        const m = /^([0-9a-f-]{36})\.db(?:-wal)?$/i.exec(entry);
+        if (!m || !UUID_RE.test(m[1])) continue;
+        try {
+          const stat = fs.statSync(path.join(convDir, entry));
+          if (stat.mtimeMs > bestMtime) {
+            bestMtime = stat.mtimeMs;
+            bestId = m[1];
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+
+  try {
+    const brainDir = path.join(GEMINI_DIR, "antigravity", "brain");
+    if (fs.existsSync(brainDir)) {
+      for (const entry of fs.readdirSync(brainDir)) {
+        if (!UUID_RE.test(entry)) continue;
+        const transcriptPath = path.join(brainDir, entry, ".system_generated", "logs", "transcript.jsonl");
+        const target = fs.existsSync(transcriptPath) ? transcriptPath : path.join(brainDir, entry);
+        try {
+          const stat = fs.statSync(target);
+          if (stat.mtimeMs > bestMtime) {
+            bestMtime = stat.mtimeMs;
+            bestId = entry;
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+
+  return bestId;
+}
+
+export function resolveConversationId(explicitId, meta) {
+  if (typeof explicitId === "string" && explicitId.trim()) {
+    return explicitId.trim();
+  }
+  if (typeof meta?.conversationId === "string" && meta.conversationId.trim()) {
+    return meta.conversationId.trim();
+  }
+  return detectActiveConversationId();
+}
+
+export function listJobSnapshots(limit = 20, conversationId = "") {
   ensureDataDirs();
+  const targetConv = typeof conversationId === "string" ? conversationId.trim() : "";
   try {
     const items = [];
     for (const entry of fs.readdirSync(JOBS_DIR)) {
       if (!entry.endsWith(".json")) continue;
       try {
         const parsed = JSON.parse(fs.readFileSync(path.join(JOBS_DIR, entry), "utf8"));
-        if (parsed && parsed.job_id) {
-          items.push(parsed);
-        }
+        if (!parsed || !parsed.job_id) continue;
+        if (targetConv && parsed.conversation_id !== targetConv) continue;
+        items.push(parsed);
       } catch {}
     }
     items.sort((a, b) => (Number(b.started_at) || 0) - (Number(a.started_at) || 0));
@@ -564,8 +619,9 @@ export function requestJobCancel(jobId) {
   return snapshot;
 }
 
-export function clearFinishedJobs() {
+export function clearFinishedJobs(conversationId = "") {
   ensureDataDirs();
+  const targetConv = typeof conversationId === "string" ? conversationId.trim() : "";
   try {
     for (const entry of fs.readdirSync(JOBS_DIR)) {
       if (!entry.endsWith(".json")) continue;
@@ -573,12 +629,17 @@ export function clearFinishedJobs() {
       try {
         const parsed = JSON.parse(fs.readFileSync(fullPath, "utf8"));
         if (parsed?.status !== "running") {
+          if (targetConv && parsed?.conversation_id !== targetConv) {
+            continue;
+          }
           fs.unlinkSync(fullPath);
         }
       } catch {
-        try {
-          fs.unlinkSync(fullPath);
-        } catch {}
+        if (!targetConv) {
+          try {
+            fs.unlinkSync(fullPath);
+          } catch {}
+        }
       }
     }
   } catch {}

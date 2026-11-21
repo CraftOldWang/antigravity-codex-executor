@@ -353,9 +353,13 @@
   </section>
 
   <section class="card">
-    <div class="card-head">
+    <div class="card-head" style="margin-bottom:8px;">
       <span id="jobs-title" class="card-title">实时执行监控</span>
       <button id="btn-clear-jobs">清理已完成</button>
+    </div>
+    <div id="scope-pills" class="pills" style="margin-bottom:10px;">
+      <button type="button" class="pill active" data-scope="current">当前会话 (0)</button>
+      <button type="button" class="pill" data-scope="all">全部会话 (0)</button>
     </div>
     <div id="jobs-container">
       <p class="empty">加载中…</p>
@@ -393,13 +397,24 @@
   const btnSaveAdvanced = document.getElementById('btn-save-advanced');
   const btnRefresh = document.getElementById('btn-refresh');
   const btnClearJobs = document.getElementById('btn-clear-jobs');
+  const scopePills = document.getElementById('scope-pills');
   const jobsTitle = document.getElementById('jobs-title');
   const jobsContainer = document.getElementById('jobs-container');
   const defModelHint = document.getElementById('codex-default-model');
   const defEffortHint = document.getElementById('codex-default-effort');
 
+  const params = new URLSearchParams(location.search);
+  let serverActiveConvId = '';
+  const getActiveConvId = () =>
+    (window.sidecar && window.sidecar.conversationId) ||
+    params.get('conversationId') ||
+    serverActiveConvId ||
+    '';
+
+  let jobScope = 'current'; // 'current' | 'all'
   let lastConfigKey = '';
   let lastJobsKey = '';
+  let latestJobs = [];
   let currentSettings = null;
   let savedTimer = null;
 
@@ -525,19 +540,45 @@
     return `<div class="ev err"><span class="ev-tag">${esc(ev.type || 'ERR')}</span><span>${esc(ev.message || '')}</span></div>`;
   }
 
+  function renderScopePills(currentCount, allCount, activeConvId) {
+    const btnCurrent = scopePills.querySelector('button[data-scope="current"]');
+    const btnAll = scopePills.querySelector('button[data-scope="all"]');
+    if (btnCurrent) {
+      btnCurrent.textContent = activeConvId ? `当前会话 (${currentCount})` : `当前会话 (-)`;
+      btnCurrent.className = jobScope === 'current' ? 'pill active' : 'pill';
+    }
+    if (btnAll) {
+      btnAll.textContent = `全部会话 (${allCount})`;
+      btnAll.className = jobScope === 'all' ? 'pill active' : 'pill';
+    }
+  }
+
   function renderJobs(jobs) {
-    const key = JSON.stringify(jobs);
+    latestJobs = Array.isArray(jobs) ? jobs : [];
+    const activeConvId = getActiveConvId();
+    const key = JSON.stringify({ jobs: latestJobs, jobScope, activeConvId });
     if (key === lastJobsKey) return;
     lastJobsKey = key;
 
-    const list = Array.isArray(jobs) ? jobs : [];
+    const allList = latestJobs;
+    const currentList = activeConvId
+      ? allList.filter((j) => j.conversation_id === activeConvId)
+      : allList;
+    const list = jobScope === 'current' && activeConvId ? currentList : allList;
+
+    renderScopePills(currentList.length, allList.length, activeConvId);
+
     const runningCount = list.filter((j) => j.status === 'running').length;
     jobsTitle.textContent = runningCount > 0
       ? `实时执行监控 (${runningCount} 运行中 / 共 ${list.length})`
       : `实时执行监控 (${list.length})`;
 
     if (!list.length) {
-      jobsContainer.innerHTML = '<p class="empty">暂无 Codex 执行记录。<br>向 Antigravity 确认计划后，委派给 Codex 的每一步命令、文件修改和最终摘要都会实时显示在这里。</p>';
+      if (jobScope === 'current' && activeConvId && allList.length > 0) {
+        jobsContainer.innerHTML = `<p class="empty">当前 Antigravity 会话暂无 Codex 执行记录。<br>（共 ${allList.length} 条其他会话记录，可点击上方「全部会话」查看）</p>`;
+      } else {
+        jobsContainer.innerHTML = '<p class="empty">暂无 Codex 执行记录。<br>向 Antigravity 确认计划后，委派给 Codex 的每一步命令、文件修改和最终摘要都会实时显示在这里。</p>';
+      }
       return;
     }
 
@@ -550,6 +591,17 @@
         cfg.max_threads > 0 ? `线程: ${cfg.max_threads}` : '',
         cfg.sandbox ? `沙箱: ${cfg.sandbox}` : '',
       ].filter(Boolean);
+
+      let sessionChipHtml = '';
+      if (jobScope === 'all' || !activeConvId) {
+        if (activeConvId && job.conversation_id === activeConvId) {
+          sessionChipHtml = '<span class="chip" style="color:var(--ok);">当前会话</span>';
+        } else if (job.conversation_id) {
+          sessionChipHtml = `<span class="chip mono" title="${esc(job.conversation_id)}">会话: ${esc(job.conversation_id.slice(0, 8))}</span>`;
+        } else {
+          sessionChipHtml = '<span class="chip">未绑定会话</span>';
+        }
+      }
 
       const eventsHtml = Array.isArray(job.recent_events) && job.recent_events.length
         ? `<div class="timeline">${job.recent_events.map(renderEvent).join('')}</div>`
@@ -590,7 +642,7 @@
           </div>
           <div class="job-cwd mono" title="${esc(job.cwd)}">${esc(job.cwd)}</div>
           ${job.prompt_preview ? `<div class="job-prompt">${esc(job.prompt_preview)}</div>` : ''}
-          <div class="chips">${chips.map((c) => `<span class="chip">${esc(c)}</span>`).join('')}</div>
+          <div class="chips">${sessionChipHtml}${chips.map((c) => `<span class="chip">${esc(c)}</span>`).join('')}</div>
           ${eventsHtml}
           ${summaryHtml}
           ${diffLines}
@@ -636,11 +688,16 @@
   async function refresh() {
     if (document.hidden) return;
     try {
-      const res = await doFetch('/api/state');
+      const conv = getActiveConvId();
+      const qs = conv ? `?${new URLSearchParams({ conversationId: conv })}` : '';
+      const res = await doFetch(`/api/state${qs}`);
       const data = await res.json();
       if (!data.ok) {
         liveDot.classList.remove('on');
         return;
+      }
+      if (data.active_conversation_id) {
+        serverActiveConvId = data.active_conversation_id;
       }
       liveDot.classList.add('on');
       renderConfig(data.settings, data.codex_local, false);
@@ -677,9 +734,23 @@
     lastJobsKey = '';
     refresh();
   });
+  scopePills.querySelectorAll('button[data-scope]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.scope === 'all' ? 'all' : 'current';
+      if (next !== jobScope) {
+        jobScope = next;
+        lastJobsKey = '';
+        renderJobs(latestJobs);
+      }
+    });
+  });
   btnClearJobs.addEventListener('click', async () => {
     try {
-      await doFetch('/api/job-action?action=clear');
+      const qs = new URLSearchParams({
+        action: 'clear',
+        conversation_id: jobScope === 'current' ? getActiveConvId() : '',
+      });
+      await doFetch(`/api/job-action?${qs}`);
       lastJobsKey = '';
       await refresh();
     } catch {}
