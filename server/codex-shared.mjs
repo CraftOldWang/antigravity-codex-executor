@@ -500,9 +500,131 @@ export function readJobSnapshot(jobId) {
   }
 }
 
-export function detectActiveConversationId() {
-  let bestId = "";
-  let bestMtime = 0;
+function readTailUtf8(filePath, maxBytes = 16384) {
+  let fd;
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size === 0) return { text: "", truncated: false, mtimeMs: stat.mtimeMs };
+    const start = Math.max(0, stat.size - maxBytes);
+    const len = stat.size - start;
+    const buf = Buffer.allocUnsafe(len);
+    fd = fs.openSync(filePath, "r");
+    const bytesRead = fs.readSync(fd, buf, 0, len, start);
+    return {
+      text: buf.toString("utf8", 0, bytesRead),
+      truncated: start > 0,
+      mtimeMs: stat.mtimeMs,
+    };
+  } catch {
+    return { text: "", truncated: false, mtimeMs: 0 };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function isCodexToolCall(tc) {
+  if (!tc || typeof tc !== "object") return false;
+  const name = typeof tc.name === "string" ? tc.name : "";
+  if (name === "codex" || name.endsWith("_codex")) return true;
+  if (name === "call_mcp_tool") {
+    const toolName = tc.args?.ToolName || tc.args?.toolName;
+    if (toolName === "codex") return true;
+  }
+  return false;
+}
+
+function scoreTranscriptToolCall(tc, toolArgs) {
+  if (!isCodexToolCall(tc)) return 0;
+  let score = 1;
+  let callArgs = tc.name === "call_mcp_tool" ? tc.args?.Arguments : tc.args;
+  if (typeof callArgs === "string") {
+    try {
+      callArgs = JSON.parse(callArgs);
+    } catch {}
+  }
+
+  const promptSnippet = typeof toolArgs?.prompt === "string" ? toolArgs.prompt.trim().slice(0, 40) : "";
+  const targetCwd = typeof toolArgs?.cwd === "string" ? toolArgs.cwd.trim() : "";
+
+  if (promptSnippet) {
+    const callPrompt = typeof callArgs?.prompt === "string" ? callArgs.prompt : "";
+    if (callPrompt && callPrompt.includes(promptSnippet)) {
+      score += 4;
+    } else if (JSON.stringify(tc.args || {}).includes(JSON.stringify(promptSnippet).slice(1, -1))) {
+      score += 4;
+    }
+  }
+  if (targetCwd) {
+    const callCwd = typeof callArgs?.cwd === "string" ? callArgs.cwd.trim() : "";
+    if (callCwd && path.resolve(callCwd) === path.resolve(targetCwd)) {
+      score += 2;
+    }
+  }
+  return score;
+}
+
+export function detectActiveConversationId(toolArgs = {}) {
+  const candidates = [];
+  try {
+    const brainDir = path.join(GEMINI_DIR, "antigravity", "brain");
+    if (fs.existsSync(brainDir)) {
+      for (const entry of fs.readdirSync(brainDir)) {
+        if (!UUID_RE.test(entry)) continue;
+        const transcriptPath = path.join(brainDir, entry, ".system_generated", "logs", "transcript.jsonl");
+        try {
+          if (fs.existsSync(transcriptPath)) {
+            const stat = fs.statSync(transcriptPath);
+            candidates.push({ id: entry, transcriptPath, mtimeMs: stat.mtimeMs });
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  let bestMatchedId = "";
+  let bestScore = 0;
+  for (const cand of candidates.slice(0, 5)) {
+    const { text, truncated } = readTailUtf8(cand.transcriptPath, 16384);
+    if (!text) continue;
+    const lines = text.split(/\r?\n/);
+    if (truncated && lines.length > 0) {
+      lines.shift();
+    }
+    let checkedSteps = 0;
+    for (let i = lines.length - 1; i >= 0 && checkedSteps < 10; i -= 1) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      let step;
+      try {
+        step = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      checkedSteps += 1;
+      if (step?.type === "PLANNER_RESPONSE" && Array.isArray(step.tool_calls)) {
+        for (const tc of step.tool_calls) {
+          const score = scoreTranscriptToolCall(tc, toolArgs);
+          if (score > bestScore) {
+            bestScore = score;
+            bestMatchedId = cand.id;
+          }
+        }
+      }
+    }
+  }
+
+  if (bestMatchedId) {
+    return bestMatchedId;
+  }
+
+  let bestId = candidates[0]?.id || "";
+  let bestMtime = candidates[0]?.mtimeMs || 0;
 
   try {
     const convDir = path.join(GEMINI_DIR, "antigravity", "conversations");
@@ -521,35 +643,17 @@ export function detectActiveConversationId() {
     }
   } catch {}
 
-  try {
-    const brainDir = path.join(GEMINI_DIR, "antigravity", "brain");
-    if (fs.existsSync(brainDir)) {
-      for (const entry of fs.readdirSync(brainDir)) {
-        if (!UUID_RE.test(entry)) continue;
-        const transcriptPath = path.join(brainDir, entry, ".system_generated", "logs", "transcript.jsonl");
-        const target = fs.existsSync(transcriptPath) ? transcriptPath : path.join(brainDir, entry);
-        try {
-          const stat = fs.statSync(target);
-          if (stat.mtimeMs > bestMtime) {
-            bestMtime = stat.mtimeMs;
-            bestId = entry;
-          }
-        } catch {}
-      }
-    }
-  } catch {}
-
   return bestId;
 }
 
-export function resolveConversationId(explicitId, meta) {
+export function resolveConversationId(explicitId, meta, toolArgs = {}) {
   if (typeof explicitId === "string" && explicitId.trim()) {
     return explicitId.trim();
   }
   if (typeof meta?.conversationId === "string" && meta.conversationId.trim()) {
     return meta.conversationId.trim();
   }
-  return detectActiveConversationId();
+  return detectActiveConversationId(toolArgs);
 }
 
 export function listJobSnapshots(limit = 20, conversationId = "") {

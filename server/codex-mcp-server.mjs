@@ -856,11 +856,6 @@ const TOOLS = [
           type: "number",
           description: "Max seconds to wait before returning running status (0-600, default 180).",
         },
-        conversation_id: {
-          type: "string",
-          description:
-            "Current Antigravity Conversation ID (UUID from <user_information>), used to filter the Sidecar live monitor to the current session.",
-        },
       },
       required: ["cwd"],
       additionalProperties: false,
@@ -994,7 +989,7 @@ function buildConfigArgs(effective) {
 
 async function handleCodex(args, progressToken, meta) {
   const cwd = validateCwd(args?.cwd);
-  const conversationId = resolveConversationId(args?.conversation_id, meta);
+  const conversationId = resolveConversationId(args?.conversation_id, meta, args);
   const mode = args?.mode === "review" ? "review" : "exec";
   const sessionId = typeof args?.session_id === "string" ? args.session_id.trim() : "";
   const promptText = typeof args?.prompt === "string" ? args.prompt.trim() : "";
