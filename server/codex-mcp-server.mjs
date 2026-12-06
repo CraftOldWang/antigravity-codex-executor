@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 /**
- * Stdio MCP server (v2) wrapping local OpenAI Codex CLI (`codex exec`, `resume`, `review`).
- * Exposes 3 consolidated tools: `codex`, `codex_job`, `codex_info`.
+ * Stdio MCP server for Codex and Antigravity CLI workers.
  * Shares settings and live job state with the Sidecar UI via `codex-shared.mjs`.
  *
  * Protocol: JSON-RPC 2.0 over newline-delimited UTF-8 stdio.
@@ -13,15 +12,23 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { recoverRolloutUsage } from "./codex-rollout-usage.mjs";
 import {
   VALID_EFFORTS,
   VALID_EFFORT_SET,
   VALID_SANDBOXES,
   VALID_SUBAGENT_POLICIES,
+  appendTraceRecord,
   buildResumeCommand,
   inspectCodexEnvironment,
   killPidTree,
   listJobSnapshots,
+  sessionHistory,
+  isHydrogen,
+  resolveWorkerModel,
+  hydrogenEffort,
+  hydrogenCliArgs,
+  usageDelta,
   readJobSnapshot,
   readPluginSettings,
   requestJobCancel,
@@ -36,12 +43,13 @@ const SERVER_INFO = {
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const DEFAULT_WAIT_SECONDS = 180;
-const MAX_WAIT_SECONDS = 600;
+const DEFAULT_WAIT_SECONDS = -1;
+const MAX_TIMER_WAIT_SECONDS = 2147483;
 const MAX_IN_MEMORY_JOBS = 50;
 const MAX_RECENT_EVENTS = 30;
 const MAX_STDERR_CHARS = 8192;
 const MAX_STDOUT_CHARS = 4096;
+const AUTO_REVIEW_SCOPE = "Uses Codex Guardian for approval requests in workspace-write exec and resume jobs only.";
 
 const SUBAGENT_PREFER_HINT =
   "[Subagent Orchestration Hint]: Multi-agent mode is enabled. If this task contains independent subtasks (e.g. separate modules, tests, or verification), actively spawn subagents in parallel and synthesize their results.";
@@ -112,6 +120,13 @@ function truncateText(text, maxLen = 200) {
   return `${single.slice(0, maxLen - 3)}...`;
 }
 
+function capMultilineText(text, maxLength, suffix = "") {
+  if (text.length <= maxLength) return text;
+  const end = maxLength - suffix.length;
+  const lastUnit = text.charCodeAt(end - 1);
+  return text.slice(0, lastUnit >= 0xd800 && lastUnit <= 0xdbff ? end - 1 : end) + suffix;
+}
+
 function appendTail(current, chunk, maxLen) {
   const combined = current + chunk;
   if (combined.length <= maxLen) {
@@ -120,15 +135,15 @@ function appendTail(current, chunk, maxLen) {
   return combined.slice(combined.length - maxLen);
 }
 
-function clampWaitSeconds(raw) {
+function parseWaitSeconds(raw) {
   if (raw === undefined || raw === null) {
     return DEFAULT_WAIT_SECONDS;
   }
   const num = Number(raw);
-  if (!Number.isFinite(num)) {
+  if (!Number.isFinite(num) || num < 0 || num > MAX_TIMER_WAIT_SECONDS) {
     return DEFAULT_WAIT_SECONDS;
   }
-  return Math.max(0, Math.min(MAX_WAIT_SECONDS, num));
+  return num;
 }
 
 function stripBenignWindowsWarnings(stderrText, exitCode) {
@@ -314,7 +329,9 @@ function evictOldMemoryJobs() {
   }
 }
 
-function pushJobEvent(job, summaryObj) {
+function recordEvent(job, summaryObj) {
+  job.event_count += 1;
+  job.last_activity_at = Date.now();
   job.recent_events.push({
     ts: new Date().toISOString(),
     ...summaryObj,
@@ -331,17 +348,26 @@ function buildDiskSnapshot(job) {
     job_id: job.job_id,
     conversation_id: job.conversation_id || null,
     pid: job.pid || null,
+    worker: job.worker,
     kind: job.kind,
     cwd: job.cwd,
     status: job.status,
     started_at: job.started_at,
+    event_count: job.event_count,
+    last_activity_at: job.last_activity_at,
     finished_at: job.finished_at,
     elapsed_seconds,
     session_id: job.session_id,
-    resume_command: buildResumeCommand(job.cwd, job.session_id),
+    turn_id: job.turn_id,
+    subagents: job.subagents,
+    resume_command: job.kind === "agy" ? null : buildResumeCommand(job.cwd, job.session_id),
     prompt_preview: job.prompt_preview,
+    prompt_full: job.prompt_full,
+    auto_review: job.effective_config.auto_review,
     effective_config: job.effective_config,
     recent_events: job.recent_events,
+    usage: job.usage || null,
+    ...(job.cumulative_usage ? { cumulative_usage: job.cumulative_usage } : {}),
     summary: job.summary,
     changed_files: job.changed_files,
     git_diff_stat: job.git_diff_stat,
@@ -351,88 +377,161 @@ function buildDiskSnapshot(job) {
 }
 
 function scheduleDiskFlush(job) {
-  if (job.flushTimer || job.finalized) {
+  if (job.flushTimer || job.status !== "running" || job.finalized) {
     return;
   }
   job.flushTimer = setTimeout(() => {
     job.flushTimer = null;
-    if (!job.finalized) {
-      writeJobSnapshot(buildDiskSnapshot(job));
-    }
+    if (job.status !== "running" || job.finalized) return;
+    const diskSnap = readJobSnapshot(job.job_id, { checkLiveness: false });
+    if (!diskSnap?.cancel_requested) writeJobSnapshot(buildDiskSnapshot(job));
   }, 300);
+}
+
+function updateSubagents(job, item) {
+  const states = item.agents_states ?? {};
+  if (item.tool === "spawn_agent") {
+    const receivers = Array.isArray(item.receiver_thread_ids) ? item.receiver_thread_ids : [];
+    for (const id of new Set([...receivers, ...Object.keys(states)])) {
+      if (typeof id === "string" && id && !job.subagents.some((agent) => agent.id === id)) {
+        job.subagents.push({ id, status: "spawned" });
+      }
+    }
+  }
+  for (const agent of job.subagents) {
+    const status = states[agent.id]?.status;
+    if (typeof status === "string" && status) agent.status = status;
+  }
 }
 
 function processJsonlLine(job, rawLine) {
   const line = rawLine.trim();
   if (!line) {
-    return false;
+    return;
   }
   let event;
   try {
     event = JSON.parse(line);
   } catch {
-    return false;
+    return;
   }
 
-  let updated = false;
   const sid = event.thread_id || event.session_id || event.thread?.id;
   if (typeof sid === "string" && sid && job.session_id !== sid) {
     job.session_id = sid;
-    updated = true;
+  }
+
+  const turnId = event.turn_id || event.turn?.id;
+  if (typeof turnId === "string" && turnId) job.turn_id = turnId;
+
+  if (event.type === "turn.completed" && event.usage && typeof event.usage === "object") {
+    // A final CLI count supersedes any estimate recovered during cancellation.
+    if (job.usage?.partial) job.usage = null;
+    const usage = (job.usage ??= {
+      input_tokens: 0,
+      cached_input_tokens: 0,
+      output_tokens: 0,
+      total_tokens: 0,
+    });
+    usage.input_tokens += Number(event.usage.input_tokens) || 0;
+    usage.cached_input_tokens += Number(event.usage.cached_input_tokens) || 0;
+    usage.output_tokens += Number(event.usage.output_tokens) || 0;
+    usage.total_tokens = usage.input_tokens + usage.output_tokens;
+    return;
+  }
+
+  if ((event.type === "item.started" || event.type === "item.completed") && event.item?.type === "collab_tool_call") {
+    updateSubagents(job, event.item);
+    return;
   }
 
   if (event.type === "item.completed" && event.item && typeof event.item === "object") {
     const item = event.item;
     if (item.type === "agent_message" && typeof item.text === "string") {
       job.last_agent_message = item.text;
-      pushJobEvent(job, { type: "agent_message", text: truncateText(item.text, 240) });
-      return true;
+      recordEvent(job, { type: "agent_message", text: capMultilineText(item.text, 2000) });
+      return;
     }
     if (item.type === "command_execution") {
-      pushJobEvent(job, {
+      recordEvent(job, {
         type: "command_execution",
         command: truncateText(item.command || "", 180),
         exit_code: item.exit_code ?? null,
         status: item.status || null,
       });
-      return true;
+      return;
     }
     if (item.type === "file_change") {
       const changes = Array.isArray(item.changes)
         ? item.changes.slice(0, 12).map((c) => `${c.kind || "edit"}:${c.path || ""}`)
         : undefined;
-      pushJobEvent(job, {
+      recordEvent(job, {
         type: "file_change",
         changes: changes || truncateText(JSON.stringify(item), 180),
       });
-      return true;
+      return;
     }
     if (item.type === "mcp_tool_call") {
-      pushJobEvent(job, {
+      recordEvent(job, {
         type: "mcp_tool_call",
         server: item.server || null,
         tool: item.tool || null,
         status: item.status || null,
       });
-      return true;
+      return;
     }
     if (item.type === "error") {
       const msg = item.message || JSON.stringify(item);
-      pushJobEvent(job, { type: "error", message: truncateText(msg, 220) });
-      return true;
+      recordEvent(job, { type: "error", message: truncateText(msg, 220) });
+      return;
     }
   }
 
   if (event.type === "turn.failed" || event.type === "error") {
     const msg = event.error?.message || event.message || JSON.stringify(event);
-    pushJobEvent(job, { type: event.type, message: truncateText(msg, 220) });
-    return true;
+    recordEvent(job, { type: event.type, message: truncateText(msg, 220) });
   }
-
-  return updated;
 }
 
-function startCodexJob({
+function processAgyLine(job, rawLine) {
+  let event;
+  try {
+    event = JSON.parse(rawLine);
+  } catch {
+    return;
+  }
+  if (event?.event === "init") {
+    job.session_id = event.conversation_id || job.session_id;
+    recordEvent(job, { type: "agy.init", message: "Antigravity CLI session started" });
+  } else if (event?.event === "step_update" && event.step_update) {
+    const step = event.step_update;
+    job.session_id = step.conversation_id || job.session_id;
+    if (step.step_type === "agent_response" && typeof step.text_delta === "string") {
+      job.last_agent_message = appendTail(job.last_agent_message, step.text_delta, MAX_STDOUT_CHARS);
+    }
+    if (step.state === "DONE") {
+      recordEvent(job, { type: "agy.step", message: step.tool_name || step.step_type });
+    }
+  } else if (event?.event === "result" && event.result) {
+    const result = event.result;
+    job.agy_result = result;
+    job.session_id = result.conversation_id || job.session_id;
+    if (result.usage) {
+      const usage = result.usage;
+      job.cumulative_usage = {
+        input_tokens: usage.input_tokens || 0,
+        output_tokens: usage.output_tokens || 0,
+        cached_input_tokens: usage.cache_read_tokens || 0,
+        reasoning_output_tokens: usage.thinking_tokens || 0,
+        total_tokens: usage.total_tokens ?? ((usage.input_tokens || 0) + (usage.output_tokens || 0)),
+      };
+      job.usage = usageDelta(job.cumulative_usage, job.previousUsage);
+    }
+    recordEvent(job, { type: "agy.result", message: result.status || "Unknown result" });
+  }
+}
+
+function startWorkerJob({
   kind,
   cwd,
   args,
@@ -440,24 +539,37 @@ function startCodexJob({
   lastMsgFile,
   effectiveConfig,
   promptPreview,
+  promptText,
   conversationId,
+  sessionId,
+  previousUsage,
+  resolved = resolveCodexCommand(),
 }) {
   evictOldMemoryJobs();
-  const resolved = resolveCodexCommand();
+  const isAgy = kind === "agy";
+  const processLine = isAgy ? processAgyLine : processJsonlLine;
   const jobId = crypto.randomBytes(6).toString("hex");
+  const startedAt = Date.now();
 
   const job = {
     job_id: jobId,
+    worker: isAgy ? "agy" : "codex",
+    previousUsage,
     conversation_id: conversationId || null,
     pid: null,
     kind,
     cwd,
     status: "running",
-    started_at: Date.now(),
+    started_at: startedAt,
+    event_count: 0,
+    last_activity_at: startedAt,
     finished_at: null,
-    session_id: null,
+    session_id: sessionId || null,
+    turn_id: null,
+    subagents: [],
     last_agent_message: "",
     recent_events: [],
+    usage: null,
     stderr_tail: "",
     stdout_tail: "",
     exit_code: null,
@@ -467,6 +579,7 @@ function startCodexJob({
     git_diff_stat: "",
     effective_config: effectiveConfig,
     prompt_preview: truncateText(promptPreview || "", 240),
+    prompt_full: isAgy ? promptText : stdinPrompt ?? promptText,
     child: null,
     lastMsgFile,
     flushTimer: null,
@@ -497,6 +610,7 @@ function startCodexJob({
     job.exit_code = -1;
     job.finished_at = Date.now();
     job.status = "failed";
+    if (!isAgy) job.usage = recoverRolloutUsage(job);
     job.finalized = true;
     try {
       if (lastMsgFile && fs.existsSync(lastMsgFile)) {
@@ -522,24 +636,22 @@ function startCodexJob({
   let stdoutBuffer = "";
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
+    job.last_activity_at = Date.now();
     job.stdout_tail = appendTail(job.stdout_tail, chunk, MAX_STDOUT_CHARS);
     stdoutBuffer += chunk;
     const lines = stdoutBuffer.split("\n");
     stdoutBuffer = lines.pop() ?? "";
-    let changed = false;
     for (const line of lines) {
-      if (processJsonlLine(job, line)) {
-        changed = true;
-      }
+      processLine(job, line);
     }
-    if (changed) {
-      scheduleDiskFlush(job);
-    }
+    scheduleDiskFlush(job);
   });
 
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk) => {
+    job.last_activity_at = Date.now();
     job.stderr_tail = appendTail(job.stderr_tail, chunk, MAX_STDERR_CHARS);
+    scheduleDiskFlush(job);
   });
 
   async function finalize(code, signal) {
@@ -547,13 +659,14 @@ function startCodexJob({
       return;
     }
     job.finalized = true;
+    const exitedAt = Date.now();
     if (job.flushTimer) {
       clearTimeout(job.flushTimer);
       job.flushTimer = null;
     }
 
     if (stdoutBuffer.trim()) {
-      processJsonlLine(job, stdoutBuffer);
+      processLine(job, stdoutBuffer);
       stdoutBuffer = "";
     }
 
@@ -576,20 +689,34 @@ function startCodexJob({
     job.signal = signal ?? null;
     job.stderr_tail = stripBenignWindowsWarnings(job.stderr_tail, job.exit_code);
     job.summary = fileSummary || job.last_agent_message.trim() || job.stdout_tail.trim();
-
-    const gitSnap = await collectGitSnapshot(cwd);
-    job.changed_files = gitSnap.changed_files;
-    job.git_diff_stat = gitSnap.git_diff_stat;
-
-    // Respect cancellation triggered externally via the Sidecar UI.
-    const diskSnap = readJobSnapshot(job.job_id);
-    if (diskSnap?.cancel_requested) {
-      job.status = "cancelled";
+    if (isAgy) {
+      job.summary = job.agy_result?.response?.trim() || job.last_agent_message.trim();
+      if (job.agy_result?.status !== "SUCCESS") {
+        if (job.exit_code === 0) job.exit_code = 1;
+        const message = job.agy_result?.error || (!job.agy_result && "Antigravity CLI exited before returning a result.");
+        if (message) job.stderr_tail = appendTail(job.stderr_tail, `\n${message}`, MAX_STDERR_CHARS);
+      }
     }
 
-    job.finished_at = Date.now();
+    if (job.kind !== "review" && job.effective_config?.sandbox !== "read-only") {
+      const gitSnap = await collectGitSnapshot(cwd);
+      job.changed_files = gitSnap.changed_files;
+      job.git_diff_stat = gitSnap.git_diff_stat;
+    }
+
+    // Respect cancellation triggered externally via the Sidecar UI.
+    const diskSnap = readJobSnapshot(job.job_id, { checkLiveness: false });
+    if (diskSnap?.cancel_requested) {
+      job.status = "cancelled";
+      job.finished_at ??= diskSnap.finished_at;
+    }
+
+    job.finished_at ??= exitedAt;
     if (job.status !== "cancelled") {
       job.status = job.exit_code === 0 ? "completed" : "failed";
+    }
+    if (job.status !== "completed" && !job.usage) {
+      job.usage = (isAgy ? null : recoverRolloutUsage(job)) ?? diskSnap?.usage ?? null;
     }
 
     writeJobSnapshot(buildDiskSnapshot(job));
@@ -608,11 +735,67 @@ function startCodexJob({
   return job;
 }
 
-function formatJobResponse(snapshotSource) {
+function getLatestAgentMessage(snapshotSource) {
+  if (typeof snapshotSource.last_agent_message === "string" && snapshotSource.last_agent_message.trim()) {
+    return snapshotSource.last_agent_message;
+  }
+  const events = Array.isArray(snapshotSource.recent_events) ? snapshotSource.recent_events : [];
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i]?.type === "agent_message" && typeof events[i].text === "string") {
+      return events[i].text;
+    }
+  }
+  return "";
+}
+
+function formatJobResponse(snapshotSource, detail = "concise") {
   const endTs = snapshotSource.finished_at ?? Date.now();
   const elapsed_seconds =
     snapshotSource.elapsed_seconds ??
     Math.round(((endTs - (Number(snapshotSource.started_at) || endTs)) / 1000) * 10) / 10;
+
+  const hint = `Still running. Wait for completion or call codex_job(job_id="${snapshotSource.job_id}", action="wait") / action="cancel". Do not use detail="full" while running.`;
+  if (detail === "concise") {
+    const common = {
+      status: snapshotSource.status,
+      job_id: snapshotSource.job_id,
+      ...(snapshotSource.status !== "running" || snapshotSource.kind === "agy" ? { kind: snapshotSource.kind } : {}),
+      ...(snapshotSource.session_id ? { session_id: snapshotSource.session_id } : {}),
+      elapsed_seconds,
+    };
+    if (snapshotSource.status === "running") {
+      const latestMsg = getLatestAgentMessage(snapshotSource).trim();
+      const steps = Number(snapshotSource.event_count) ||
+        (Array.isArray(snapshotSource.recent_events) ? snapshotSource.recent_events.length : 0);
+      const now = Date.now();
+      const lastActivity = Number(snapshotSource.last_activity_at) || Number(snapshotSource.started_at) || now;
+      const idle_seconds = Math.max(0, Math.round((now - lastActivity) / 100) / 10);
+      return {
+        ...common,
+        steps,
+        idle_seconds,
+        ...(latestMsg ? { latest_message: capMultilineText(latestMsg, 500, "...") } : {}),
+        hint,
+      };
+    }
+    const summary = snapshotSource.summary || "";
+    if (snapshotSource.status === "completed") {
+      return { ...common, summary };
+    }
+    if (snapshotSource.status === "failed") {
+      const stderr = (snapshotSource.stderr_tail || "").trim();
+      const prefix = "...(truncated)\n";
+      const error = stderr.length > 1500 ? prefix + stderr.slice(-(1500 - prefix.length)) : stderr;
+      return {
+        ...common,
+        exit_code: snapshotSource.exit_code,
+        ...(summary ? { summary } : {}),
+        error: error || `${snapshotSource.kind === "agy" ? "Antigravity CLI" : "Codex"} exited with code ${snapshotSource.exit_code}`,
+        hint: `Call codex_job(job_id="${snapshotSource.job_id}", action="status", detail="full") for full trace.`,
+      };
+    }
+    return { ...common, ...(summary ? { summary } : {}) };
+  }
 
   const base = {
     status: snapshotSource.status,
@@ -621,16 +804,18 @@ function formatJobResponse(snapshotSource) {
     kind: snapshotSource.kind,
     cwd: snapshotSource.cwd,
     session_id: snapshotSource.session_id || null,
-    resume_command: buildResumeCommand(snapshotSource.cwd, snapshotSource.session_id),
+    resume_command: snapshotSource.kind === "agy" ? null : buildResumeCommand(snapshotSource.cwd, snapshotSource.session_id),
     effective_config: snapshotSource.effective_config,
     elapsed_seconds,
     recent_events: snapshotSource.recent_events || [],
+    subagents: snapshotSource.subagents || [],
+    usage: snapshotSource.usage || null,
   };
 
   if (snapshotSource.status === "running") {
     return {
       ...base,
-      hint: `Codex job is still running. Call codex_job with job_id="${snapshotSource.job_id}" and action="wait" to continue waiting, or action="cancel" to stop it.`,
+      hint,
     };
   }
 
@@ -649,9 +834,9 @@ function formatJobResponse(snapshotSource) {
   return finished;
 }
 
-async function waitForJob(job, waitSeconds, progressToken) {
-  const waitSec = clampWaitSeconds(waitSeconds);
-  if (job.status === "running" && waitSec > 0) {
+async function waitForJob(job, waitSeconds, progressToken, detail = "concise") {
+  const waitSec = parseWaitSeconds(waitSeconds);
+  if (job.status === "running" && waitSec !== 0) {
     let timer;
     let progressInterval;
     try {
@@ -666,18 +851,20 @@ async function waitForJob(job, waitSeconds, progressToken) {
         }, 10000);
       }
 
-      await Promise.race([
-        job.donePromise,
-        new Promise((resolve) => {
+      if (waitSec < 0) {
+        await job.donePromise;
+      } else {
+        const timeoutPromise = new Promise((resolve) => {
           timer = setTimeout(resolve, waitSec * 1000);
-        }),
-      ]);
+        });
+        await Promise.race([job.donePromise, timeoutPromise]);
+      }
     } finally {
       clearTimeout(timer);
       clearInterval(progressInterval);
     }
   }
-  return formatJobResponse(job);
+  return formatJobResponse(job, detail);
 }
 
 function terminateJob(job) {
@@ -685,15 +872,13 @@ function terminateJob(job) {
     return false;
   }
   job.status = "cancelled";
+  job.finished_at = Date.now();
+  killPidTree(job.pid || job.child?.pid);
+  if (job.kind !== "agy") job.usage ??= recoverRolloutUsage(job);
   writeJobSnapshot({
     ...buildDiskSnapshot(job),
     cancel_requested: true,
   });
-  if (job.pid) {
-    killPidTree(job.pid);
-  } else if (job.child?.pid) {
-    killPidTree(job.child.pid);
-  }
   return true;
 }
 
@@ -788,7 +973,7 @@ const TOOLS = [
   {
     name: "codex",
     description:
-      "Execute, resume, or review code using local OpenAI Codex CLI. Inherits defaults (model, reasoning_effort, subagent_policy, max_threads, sandbox) from the Codex Executor side panel unless overridden per call.",
+      "Execute, resume, or review code using Codex CLI or the sandboxed Hydrogen worker. Inherits defaults (model, reasoning_effort, subagent_policy, max_threads, sandbox, auto_review) from the Codex Executor side panel unless overridden per call.",
     inputSchema: {
       type: "object",
       properties: {
@@ -811,7 +996,7 @@ const TOOLS = [
         },
         session_id: {
           type: "string",
-          description: "Pass an existing session_id (or 'last') to resume a Codex conversation instead of starting fresh.",
+          description: "Resume an existing session on its original worker. 'last' selects the last Codex CLI session.",
         },
         review_target: {
           type: "string",
@@ -819,7 +1004,7 @@ const TOOLS = [
         },
         model: {
           type: "string",
-          description: "Override model (e.g. 'Astra6.2', 'gpt-5.4'). Defaults to panel setting.",
+          description: "Override model (e.g. 'gpt-6.2-astra', 'gpt-6.2-sol', 'hydrogen' or 'gemini-4-hydrogen-<tier>'). Hydrogen defaults to xhigh. Defaults to panel setting.",
         },
         reasoning_effort: {
           type: "string",
@@ -830,6 +1015,10 @@ const TOOLS = [
           type: "string",
           enum: ["read-only", "workspace-write", "danger-full-access"],
           description: "Override sandbox policy. Defaults to panel setting ('workspace-write').",
+        },
+        auto_review: {
+          type: "boolean",
+          description: `Override the panel setting for this call. ${AUTO_REVIEW_SCOPE}`,
         },
         subagent_policy: {
           type: "string",
@@ -846,7 +1035,7 @@ const TOOLS = [
         },
         worktree: {
           type: "boolean",
-          description: "Run inside a new managed Git worktree (`--worktree`).",
+          description: "Run a new exec job inside a managed Git worktree. Ignored for resume and review.",
         },
         skip_git_repo_check: {
           type: "boolean",
@@ -854,7 +1043,9 @@ const TOOLS = [
         },
         wait_seconds: {
           type: "number",
-          description: "Max seconds to wait before returning running status (0-600, default 180).",
+          minimum: -1,
+          default: DEFAULT_WAIT_SECONDS,
+          description: "-1 (default) waits until completion; 0 returns immediately; positive N waits up to N seconds.",
         },
       },
       required: ["cwd"],
@@ -864,35 +1055,45 @@ const TOOLS = [
   {
     name: "codex_job",
     description:
-      "Wait for, check status of, or cancel a Codex background job returned with status='running'.",
+      "Wait for, check, cancel, or list Codex and Antigravity CLI worker jobs.",
     inputSchema: {
       type: "object",
       properties: {
         job_id: {
           type: "string",
-          description: "The job_id returned by `codex`.",
+          description: "The job_id returned by `codex` (required except for list).",
         },
         action: {
           type: "string",
-          enum: ["wait", "status", "cancel"],
+          enum: ["wait", "status", "cancel", "list"],
+          default: "wait",
           description: "Action to perform on the job (default 'wait').",
         },
         wait_seconds: {
           type: "number",
-          description: "Max seconds to wait when action='wait' (0-600, default 180).",
+          minimum: -1,
+          default: DEFAULT_WAIT_SECONDS,
+          description: "-1 (default) waits until completion; 0 returns immediately; positive N waits up to N seconds.",
         },
+        detail: { type: "string", enum: ["concise", "full"], default: "concise", description: "Response detail for wait, status, or cancel." },
+        scope: { type: "string", enum: ["current", "all"], default: "current", description: "Conversation scope for list." },
+        limit: { type: "integer", minimum: 1, maximum: 50, default: 5, description: "Maximum jobs to list." },
       },
-      required: ["job_id"],
       additionalProperties: false,
     },
   },
   {
     name: "codex_info",
     description:
-      "Check Codex CLI health, list available models and configured subagents, inspect current panel defaults, or update panel defaults via set_defaults.",
+      "Check Codex CLI health and effective defaults, request optional details, or update panel defaults.",
     inputSchema: {
       type: "object",
       properties: {
+        include: {
+          type: "array",
+          items: { type: "string", enum: ["models", "subagents", "diagnostics"] },
+          description: "Optional extra sections to include.",
+        },
         set_defaults: {
           type: "object",
           description: "Optional defaults to persist in the plugin's own settings (never modifies ~/.codex/config.toml).",
@@ -900,6 +1101,7 @@ const TOOLS = [
             model: { type: "string" },
             reasoning_effort: { type: "string" },
             sandbox: { type: "string", enum: ["read-only", "workspace-write", "danger-full-access"] },
+            auto_review: { type: "boolean", description: `Defaults to false. ${AUTO_REVIEW_SCOPE}` },
             subagent_policy: { type: "string", enum: ["default", "auto", "prefer", "off"] },
             max_threads: { type: "number" },
             profile: { type: "string" },
@@ -932,6 +1134,10 @@ function resolveEffectiveConfig(args, panelSettings) {
   if (!VALID_SANDBOXES.has(sandbox)) {
     throw new Error(`Invalid sandbox '${sandbox}'.`);
   }
+  if (args?.auto_review !== undefined && typeof args.auto_review !== "boolean") {
+    throw new Error("auto_review must be a boolean.");
+  }
+  const auto_review = sandbox === "workspace-write" && (args?.auto_review ?? panelSettings.auto_review);
 
   const subagent_policy = args?.subagent_policy || panelSettings.subagent_policy || "auto";
   if (!VALID_SUBAGENT_POLICIES.has(subagent_policy)) {
@@ -958,6 +1164,7 @@ function resolveEffectiveConfig(args, panelSettings) {
     model,
     reasoning_effort,
     sandbox,
+    auto_review,
     subagent_policy,
     max_threads,
     profile,
@@ -974,9 +1181,9 @@ function buildConfigArgs(effective) {
     flags.push("-c", `model_reasoning_effort="${effective.reasoning_effort}"`);
   }
   if (effective.subagent_policy === "auto" || effective.subagent_policy === "prefer") {
-    flags.push("-c", "multi_agent=true");
+    flags.push("--enable", "multi_agent");
   } else if (effective.subagent_policy === "off") {
-    flags.push("-c", "multi_agent=false");
+    flags.push("--disable", "multi_agent");
   }
   if (effective.max_threads > 0) {
     flags.push("-c", `agents.max_threads=${effective.max_threads}`);
@@ -984,15 +1191,21 @@ function buildConfigArgs(effective) {
   for (const kv of effective.extra_entries) {
     flags.push("-c", kv);
   }
+  // Keep the explicit -s independent of approval routing. The shorthand also sets the sandbox.
+  // Explicitly select the user reviewer when off, including when resuming a Guardian session.
+  flags.push("-c", `approvals_reviewer="${effective.auto_review ? "auto_review" : "user"}"`);
+  if (effective.auto_review) {
+    flags.push("-c", 'approval_policy="on-request"');
+  }
   return flags;
 }
 
 async function handleCodex(args, progressToken, meta) {
   const cwd = validateCwd(args?.cwd);
-  const conversationId = resolveConversationId(args?.conversation_id, meta, args);
+  const conversationId = resolveConversationId(args?.conversation_id, meta);
   const mode = args?.mode === "review" ? "review" : "exec";
   const sessionId = typeof args?.session_id === "string" ? args.session_id.trim() : "";
-  const promptText = typeof args?.prompt === "string" ? args.prompt.trim() : "";
+  const promptText = typeof args?.prompt === "string" && args.prompt.trim() ? args.prompt : "";
 
   let planContent = "";
   if (typeof args?.plan_file === "string" && args.plan_file.trim()) {
@@ -1002,7 +1215,8 @@ async function handleCodex(args, progressToken, meta) {
     if (!isFile(planPath)) {
       throw new Error(`plan_file does not exist: ${planPath}`);
     }
-    planContent = fs.readFileSync(planPath, "utf8").trim();
+    const rawPlan = fs.readFileSync(planPath, "utf8");
+    if (rawPlan.trim()) planContent = rawPlan;
   }
 
   let combinedPrompt =
@@ -1012,18 +1226,36 @@ async function handleCodex(args, progressToken, meta) {
 
   const panelSettings = readPluginSettings();
   const effective = resolveEffectiveConfig(args, panelSettings);
+  const last = sessionId.toLowerCase() === "last";
+  const prior = last ? { worker: "codex" } : sessionId ? sessionHistory(sessionId) : {};
+  const explicitModel = args?.model?.trim();
+  effective.model = resolveWorkerModel(effective.model, explicitModel, prior.worker);
+  if (isHydrogen(effective.model)) {
+    const panelEffort = !explicitModel && effective.model === "hydrogen" && panelSettings.model === "hydrogen"
+      ? panelSettings.reasoning_effort : "";
+    const effort = hydrogenEffort(effective.model, args?.reasoning_effort?.trim() || panelEffort);
+    const cliArgs = hydrogenCliArgs(effort, effective.sandbox, mode, sessionId);
+    if (!combinedPrompt) throw new Error("Provide at least one of 'prompt' or 'plan_file'.");
+    if (args?.worktree) throw new Error("worktree is supported only by the Codex worker.");
+    return runHydrogen({ cwd, prompt: combinedPrompt, conversationId, sessionId, effort, sandbox: effective.sandbox,
+      cliArgs, previousUsage: prior.cumulativeUsage, waitSeconds: args?.wait_seconds, progressToken });
+  }
+  const codexLocal = inspectCodexEnvironment();
   const lastMsgFile = makeTempOutputFile();
   const skipGitRepoCheck = args?.skip_git_repo_check === true;
   const worktree = args?.worktree === true;
   const topProfileArgs = effective.profile ? ["-p", effective.profile] : [];
+  const kind = mode === "review" ? "review" : sessionId ? "resume" : "exec";
+  if (kind === "review") {
+    // The native review agent uses approval_policy=never. Target + prompt runs as read-only exec.
+    effective.auto_review = false;
+  }
   const configArgs = buildConfigArgs(effective);
 
-  let kind = "exec";
   let cliArgs = [];
   let stdinPrompt = null;
 
   if (mode === "review") {
-    kind = "review";
     if (sessionId) {
       throw new Error("session_id cannot be combined with mode='review'.");
     }
@@ -1036,12 +1268,11 @@ async function handleCodex(args, progressToken, meta) {
       effective.sandbox = "read-only";
       cliArgs = [...topProfileArgs, "exec", "-C", cwd, "-s", "read-only", "--json", "-o", lastMsgFile];
       cliArgs.push(...configArgs);
-      if (worktree) cliArgs.push("--worktree");
       if (skipGitRepoCheck) cliArgs.push("--skip-git-repo-check");
       cliArgs.push("-");
       stdinPrompt = buildTargetReviewPrompt(effectiveTarget, combinedPrompt);
     } else {
-      cliArgs = [...topProfileArgs, "exec", "-C", cwd, "review"];
+      cliArgs = [...topProfileArgs, "exec", "-C", cwd, "-s", effective.sandbox, "review"];
       if (effectiveTarget.kind === "uncommitted") {
         cliArgs.push("--uncommitted");
       } else if (effectiveTarget.kind === "base") {
@@ -1050,7 +1281,6 @@ async function handleCodex(args, progressToken, meta) {
         cliArgs.push("--commit", effectiveTarget.value);
       }
       cliArgs.push("--json", "-o", lastMsgFile, ...configArgs);
-      if (worktree) cliArgs.push("--worktree");
       if (skipGitRepoCheck) cliArgs.push("--skip-git-repo-check");
       if (combinedPrompt && effectiveTarget.kind === "none") {
         cliArgs.push("-");
@@ -1058,7 +1288,6 @@ async function handleCodex(args, progressToken, meta) {
       }
     }
   } else if (sessionId) {
-    kind = "resume";
     if (!combinedPrompt) {
       throw new Error("Resuming a session requires 'prompt' (or 'plan_file').");
     }
@@ -1078,7 +1307,6 @@ async function handleCodex(args, progressToken, meta) {
       lastMsgFile,
       ...configArgs,
     ];
-    if (worktree) cliArgs.push("--worktree");
     if (skipGitRepoCheck) cliArgs.push("--skip-git-repo-check");
     if (sessionId.toLowerCase() === "last") {
       cliArgs.push("--last");
@@ -1088,7 +1316,6 @@ async function handleCodex(args, progressToken, meta) {
     cliArgs.push("-");
     stdinPrompt = combinedPrompt;
   } else {
-    kind = "exec";
     if (!combinedPrompt) {
       throw new Error("Provide at least one of 'prompt' or 'plan_file'.");
     }
@@ -1113,22 +1340,31 @@ async function handleCodex(args, progressToken, meta) {
     stdinPrompt = combinedPrompt;
   }
 
-  const job = startCodexJob({
+  const job = startWorkerJob({
     kind,
     cwd,
     args: cliArgs,
     stdinPrompt,
     lastMsgFile,
     effectiveConfig: {
-      model: effective.model || "(codex-default)",
-      reasoning_effort: effective.reasoning_effort || "(codex-default)",
+      model: effective.model || (
+        codexLocal.config_defaults.model ? `${codexLocal.config_defaults.model} (config)` : "(codex-default)"
+      ),
+      reasoning_effort: effective.reasoning_effort || (
+        codexLocal.config_defaults.reasoning_effort
+          ? `${codexLocal.config_defaults.reasoning_effort} (config)`
+          : "(codex-default)"
+      ),
       sandbox: effective.sandbox,
+      auto_review: effective.auto_review,
       subagent_policy: effective.subagent_policy,
       max_threads: effective.max_threads,
       profile: effective.profile || "",
     },
     promptPreview: promptText || (planContent ? `[plan_file] ${planContent}` : `[review] ${args?.review_target || "uncommitted"}`),
+    promptText: promptText || planContent,
     conversationId,
+    sessionId: sessionId.toLowerCase() === "last" ? null : sessionId,
   });
 
   const snapshot = await waitForJob(job, args?.wait_seconds, progressToken);
@@ -1138,20 +1374,87 @@ async function handleCodex(args, progressToken, meta) {
   };
 }
 
-async function handleCodexJob(args, progressToken) {
+async function runHydrogen({ cwd, prompt, conversationId, sessionId, effort, sandbox, cliArgs,
+  previousUsage, waitSeconds, progressToken }) {
+  const distro = process.platform === "win32" ? process.env.AGY_WSL_DISTRO?.trim() || "Ubuntu" : null;
+  let resolved;
+  if (distro) {
+    const target = process.env.AGY_WSL_BIN?.trim();
+    const launch = target ? [target] : ["/bin/sh", "-c", 'exec "$HOME/.local/bin/agy" "$@"', "agy"];
+    resolved = { command: "wsl.exe", prefixArgs: ["--distribution", distro, "--cd", cwd, "--exec", ...launch] };
+  } else {
+    resolved = { command: process.env.AGY_BIN?.trim() || "agy", prefixArgs: [] };
+  }
+
+  const job = startWorkerJob({
+    kind: "agy",
+    cwd,
+    args: cliArgs,
+    stdinPrompt: JSON.stringify({ event: "user", message: { content: prompt } }) + "\n",
+    effectiveConfig: {
+      model: `gemini-4-hydrogen-${effort}`,
+      reasoning_effort: effort,
+      sandbox,
+      mode: sandbox === "read-only" ? "plan" : "accept-edits",
+      ...(distro ? { wsl_distro: distro } : {}),
+    },
+    promptPreview: prompt,
+    promptText: prompt,
+    conversationId,
+    previousUsage,
+    sessionId,
+    resolved,
+  });
+  const snapshot = await waitForJob(job, waitSeconds, progressToken);
+  return { isError: snapshot.status === "failed", payload: snapshot };
+}
+
+async function handleCodexJob(args, progressToken, meta) {
+  const action = args?.action ?? "wait";
+  if (!["wait", "status", "cancel", "list"].includes(action)) {
+    throw new Error(`Invalid action '${action}'. Expected 'wait', 'status', 'cancel', or 'list'.`);
+  }
+  const detail = args?.detail === undefined ? "concise" : args.detail;
+  if (!["concise", "full"].includes(detail)) {
+    throw new Error("detail must be 'concise' or 'full'.");
+  }
+  if (action === "list") {
+    const scope = args?.scope === undefined ? "current" : args.scope;
+    if (!["current", "all"].includes(scope)) {
+      throw new Error("scope must be 'current' or 'all'.");
+    }
+    const limit = args?.limit === undefined ? 5 : args.limit;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+      throw new Error("limit must be an integer between 1 and 50.");
+    }
+    const conversationId = resolveConversationId(undefined, meta) || null;
+    if (scope === "current" && !conversationId) {
+      return { isError: false, payload: {
+        scope: "current", conversation_id: null, jobs: [],
+        note: 'No conversation_id detected from host metadata; pass scope="all" to list recent jobs across all sessions.',
+      } };
+    }
+    const items = listJobSnapshots(limit, scope === "current" ? conversationId : null, { readOnly: true }).map((j) => ({
+      job_id: j.job_id,
+      status: j.status,
+      kind: j.kind,
+      ...(j.session_id ? { session_id: j.session_id } : {}),
+      elapsed_seconds: j.elapsed_seconds,
+      prompt_brief: truncateText(j.prompt_preview || "", 80),
+      ...(scope === "all" ? { cwd: j.cwd, conversation_id: j.conversation_id || null } : {}),
+    }));
+    return { isError: false, payload: {
+      scope, ...(scope === "current" ? { conversation_id: conversationId } : {}), jobs: items,
+    } };
+  }
   const jobId = typeof args?.job_id === "string" ? args.job_id.trim() : "";
   if (!jobId) {
     throw new Error("Missing required parameter 'job_id'.");
   }
-  const action = args?.action || "wait";
-  if (!["wait", "status", "cancel"].includes(action)) {
-    throw new Error(`Invalid action '${action}'. Expected 'wait', 'status', or 'cancel'.`);
-  }
-
   const memJob = jobs.get(jobId);
   if (memJob) {
     if (action === "status") {
-      return { isError: false, payload: formatJobResponse(memJob) };
+      return { isError: false, payload: formatJobResponse(memJob, detail) };
     }
     if (action === "cancel") {
       const terminated = terminateJob(memJob);
@@ -1161,9 +1464,9 @@ async function handleCodexJob(args, progressToken) {
           new Promise((resolve) => setTimeout(resolve, 2000)),
         ]);
       }
-      return { isError: false, payload: formatJobResponse(memJob) };
+      return { isError: false, payload: formatJobResponse(memJob, detail) };
     }
-    const snapshot = await waitForJob(memJob, args?.wait_seconds, progressToken);
+    const snapshot = await waitForJob(memJob, args?.wait_seconds, progressToken, detail);
     return { isError: snapshot.status === "failed", payload: snapshot };
   }
 
@@ -1172,23 +1475,31 @@ async function handleCodexJob(args, progressToken) {
     if (!cancelled) {
       throw new Error(`Unknown job_id: ${jobId}`);
     }
-    return { isError: false, payload: formatJobResponse(cancelled) };
+    return { isError: false, payload: formatJobResponse(cancelled, detail) };
   }
 
   const diskSnap = readJobSnapshot(jobId);
   if (!diskSnap) {
     throw new Error(`Unknown job_id: ${jobId}`);
   }
-  return { isError: diskSnap.status === "failed", payload: formatJobResponse(diskSnap) };
+  return { isError: diskSnap.status === "failed", payload: formatJobResponse(diskSnap, detail) };
 }
 
-async function handleCodexInfo(args) {
+async function handleCodexInfo(args, meta) {
+  const allowedIncludes = ["models", "subagents", "diagnostics"];
+  if (args?.include !== undefined &&
+      (!Array.isArray(args.include) || args.include.some((item) => !allowedIncludes.includes(item)))) {
+    throw new Error("include must be an array containing only 'models', 'subagents', or 'diagnostics'.");
+  }
+  const includes = new Set(args?.include || []);
   let panelSettings;
   if (args?.set_defaults && typeof args.set_defaults === "object") {
     panelSettings = savePluginSettings(args.set_defaults);
   } else {
     panelSettings = readPluginSettings();
   }
+
+  const detectedConversationId = resolveConversationId(undefined, meta) || null;
 
   const resolved = resolveCodexCommand();
   const versionRes = await runQuickCommand(
@@ -1204,13 +1515,43 @@ async function handleCodexInfo(args) {
     .join(" ");
 
   const codexLocal = inspectCodexEnvironment();
-  const recentJobs = listJobSnapshots(5).map((j) => ({
-    job_id: j.job_id,
-    kind: j.kind,
-    status: j.status,
-    session_id: j.session_id || null,
-    elapsed_seconds: j.elapsed_seconds,
-  }));
+  const effective_defaults = {
+    model: panelSettings.model || codexLocal.config_defaults.model || "(codex-default)",
+    reasoning_effort: isHydrogen(panelSettings.model) ? hydrogenEffort(panelSettings.model, panelSettings.model === "hydrogen" && panelSettings.reasoning_effort) : panelSettings.reasoning_effort || codexLocal.config_defaults.reasoning_effort || "(codex-default)",
+    sandbox: panelSettings.sandbox || "workspace-write",
+    auto_review: !isHydrogen(panelSettings.model) && resolveEffectiveConfig(undefined, panelSettings).auto_review,
+    subagent_policy: panelSettings.subagent_policy || "auto",
+    max_threads: Number(panelSettings.max_threads) || 0,
+    ...(panelSettings.profile ? { profile: panelSettings.profile } : {}),
+    ...(panelSettings.extra_config ? { extra_config: panelSettings.extra_config } : {}),
+  };
+  const sections = {};
+  if (includes.has("models")) {
+    sections.models = {
+      available: codexLocal.available_models,
+      custom: panelSettings.custom_models,
+      config_default: codexLocal.config_defaults.model || null,
+      reasoning_efforts: codexLocal.reasoning_efforts,
+    };
+  }
+  if (includes.has("subagents")) {
+    sections.subagents = codexLocal.custom_subagents;
+    sections.profiles = codexLocal.profiles;
+  }
+  if (includes.has("diagnostics")) {
+    sections.diagnostics = {
+      codex_resolved_path: resolved.resolvedPath,
+      spawn_command: resolved.command,
+      node_version: process.version,
+      codex_home: codexLocal.codex_home,
+      config_readable: codexLocal.config_readable,
+      providers: codexLocal.providers,
+      detected_conversation_id: detectedConversationId,
+      received_meta: meta || null,
+      panel_settings: panelSettings,
+      config_defaults: codexLocal.config_defaults,
+    };
+  }
 
   if (!versionRes.ok) {
     return {
@@ -1222,11 +1563,8 @@ async function handleCodexInfo(args) {
         error:
           stripBenignWindowsWarnings(versionRes.stderr, versionRes.code) ||
           `codex --version exited with code ${versionRes.code}`,
-        node_version: process.version,
-        panel_settings: panelSettings,
-        codex_local: codexLocal,
         active_jobs: countRunningJobs(),
-        recent_jobs: recentJobs,
+        ...sections,
       },
     };
   }
@@ -1236,13 +1574,10 @@ async function handleCodexInfo(args) {
     payload: {
       ok: true,
       version: versionLine || versionRes.stdout.trim(),
-      codex_resolved_path: resolved.resolvedPath,
-      spawn_command: resolved.command,
-      node_version: process.version,
-      panel_settings: panelSettings,
-      codex_local: codexLocal,
+      effective_defaults,
       active_jobs: countRunningJobs(),
-      recent_jobs: recentJobs,
+      ...(args?.set_defaults !== undefined ? { updated: true } : {}),
+      ...sections,
     },
   };
 }
@@ -1257,9 +1592,9 @@ async function dispatchToolCall(params) {
     case "codex":
       return handleCodex(args, progressToken, meta);
     case "codex_job":
-      return handleCodexJob(args, progressToken);
+      return handleCodexJob(args, progressToken, meta);
     case "codex_info":
-      return handleCodexInfo(args);
+      return handleCodexInfo(args, meta);
     default:
       throw new Error(`Unknown tool: ${String(name)}`);
   }
@@ -1301,23 +1636,48 @@ async function handleJsonRpcMessage(msg) {
         break;
       }
       case "tools/call": {
-        try {
-          const { isError, payload } = await dispatchToolCall(msg.params);
-          sendResponse(msg.id, {
-            content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-            ...(isError ? { isError: true } : {}),
-          });
-        } catch (err) {
-          sendResponse(msg.id, {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify({ ok: false, error: err?.message || String(err) }, null, 2),
-              },
-            ],
-            isError: true,
-          });
+        const startedAt = Date.now();
+        const args = msg.params?.arguments;
+        const requestBytes = Buffer.byteLength(JSON.stringify(args ?? {}), "utf8");
+        const tool = msg.params?.name || "";
+        let action = null;
+        if (tool === "codex_job") {
+          action = args?.action || "wait";
+        } else if (tool === "codex") {
+          action = args?.mode === "review" ? "review" : (args?.session_id ? "resume" : "exec");
+        } else if (tool === "codex_info") {
+          action = args?.set_defaults ? "set_defaults" : "info";
         }
+
+        let isError;
+        let payload;
+        let responseText;
+        try {
+          ({ isError, payload } = await dispatchToolCall(msg.params));
+          responseText = JSON.stringify(payload);
+        } catch (err) {
+          isError = true;
+          payload = { ok: false, error: err?.message || String(err) };
+          responseText = JSON.stringify(payload);
+        }
+        const responseBytes = Buffer.byteLength(responseText, "utf8");
+        const durationMs = Date.now() - startedAt;
+        appendTraceRecord({
+          ts: new Date().toISOString(),
+          tool,
+          action,
+          conversation_id: resolveConversationId(undefined, msg.params?._meta) || null,
+          job_id: payload?.job_id || args?.job_id || null,
+          status: payload?.status || (isError ? "error" : "ok"),
+          is_error: Boolean(isError),
+          request_bytes: requestBytes,
+          response_bytes: responseBytes,
+          duration_ms: durationMs,
+        });
+        sendResponse(msg.id, {
+          content: [{ type: "text", text: responseText }],
+          ...(isError ? { isError: true } : {}),
+        });
         break;
       }
       default: {

@@ -5,6 +5,18 @@
       "args": [
         "${PLUGIN_ROOT}/server/codex-mcp-server.mjs"
       ],
+      "timeoutSeconds": -1,
+      "tools": {
+        "codex": {
+          "background": "always"
+        },
+        "codex_job": {
+          "background": "off"
+        },
+        "codex_info": {
+          "background": "off"
+        }
+      },
       "env": {
         "CODEX_DEFAULT_SANDBOX": "workspace-write"
       }

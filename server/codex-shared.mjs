@@ -11,6 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { recoverRolloutUsage } from "./codex-rollout-usage.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(__dirname, "..");
@@ -19,30 +20,22 @@ export const DATA_DIR = process.env.CODEX_EXECUTOR_DATA_DIR
   : path.join(PLUGIN_ROOT, ".data");
 export const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
 export const JOBS_DIR = path.join(DATA_DIR, "jobs");
+export const TRACES_FILE = path.join(DATA_DIR, "traces.jsonl");
 export const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
-export const GEMINI_DIR = process.env.ANTIGRAVITY_GEMINI_DIR || path.join(os.homedir(), ".gemini");
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const VALID_SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
 export const VALID_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"];
 export const VALID_EFFORT_SET = new Set(VALID_EFFORTS);
 export const VALID_SUBAGENT_POLICIES = new Set(["default", "auto", "prefer", "off"]);
 
-const BUILTIN_FALLBACK_MODELS = [
-  "Astra6.2",
-  "gpt-5.4",
-  "gpt-5.3-codex",
-  "gpt-5.2-codex",
-  "gpt-5",
-  "o3",
-  "o4-mini",
-];
+const BUILTIN_FALLBACK_MODELS = ["gpt-6.2-astra", "gpt-6.2-sol", "hydrogen"];
 
 const DEFAULT_SETTINGS = {
   model: "",
-  custom_models: ["Astra6.2"],
+  custom_models: [],
   reasoning_effort: "",
   sandbox: "workspace-write",
+  auto_review: false,
   subagent_policy: "auto",
   max_threads: 0,
   profile: "",
@@ -50,8 +43,9 @@ const DEFAULT_SETTINGS = {
   updated_at: "",
 };
 
-const MAX_STORED_JOBS = 30;
+const JOBS_PER_PAGE = 100;
 const SAFE_JOB_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
+let traceAppends = 0;
 
 export function ensureDataDirs() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -60,7 +54,10 @@ export function ensureDataDirs() {
 
 function atomicWriteJson(filePath, data) {
   ensureDataDirs();
-  const content = JSON.stringify(data, null, 2);
+  atomicWriteText(filePath, JSON.stringify(data, null, 2));
+}
+
+function atomicWriteText(filePath, content) {
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   try {
     fs.writeFileSync(tmpPath, content, "utf8");
@@ -72,6 +69,22 @@ function atomicWriteJson(filePath, data) {
       }
     } catch {}
     fs.writeFileSync(filePath, content, "utf8");
+  }
+}
+
+export function appendTraceRecord(record, maxLines = 1000) {
+  try {
+    ensureDataDirs();
+    fs.appendFileSync(TRACES_FILE, JSON.stringify(record) + "\n", "utf8");
+    if (traceAppends++ % 25 !== 0 && maxLines > 25) return;
+
+    const lines = fs.readFileSync(TRACES_FILE, "utf8").split("\n").filter((line) => line.trim());
+    if (lines.length > maxLines) {
+      const tail = lines.slice(lines.length - maxLines);
+      atomicWriteText(TRACES_FILE, tail.length ? tail.join("\n") + "\n" : "");
+    }
+  } catch {
+    // A trace write must never fail a tool call.
   }
 }
 
@@ -88,13 +101,55 @@ function dedupeStrings(items) {
   return out;
 }
 
+const hydrogenTier = /^gemini-4-hydrogen-(low|medium|high|xhigh)$/;
+
+export function isHydrogen(model) {
+  return model === "hydrogen" || hydrogenTier.test(model);
+}
+
+function unsupportedAgyModel(model) {
+  return /^(?:gemini-3\.8-flash|gemini-4-hydrogen|claude|gpt-oss)(?:-|$)/i.test(model) && !isHydrogen(model);
+}
+
+export function hydrogenEffort(model, requested) {
+  if (requested === "minimal") return "xhigh";
+  return requested || hydrogenTier.exec(model)?.[1] || "xhigh";
+}
+
+export function resolveWorkerModel(model, explicitModel, priorWorker) {
+  if (!explicitModel && priorWorker === "agy") return "hydrogen";
+  if (!explicitModel && priorWorker === "codex" && isHydrogen(model)) return "";
+  if (unsupportedAgyModel(model)) throw new Error("Only Hydrogen models are supported by the agy worker.");
+  const worker = isHydrogen(model) ? "agy" : "codex";
+  if (priorWorker && priorWorker !== worker) {
+    throw new Error(`This session belongs to the ${priorWorker} worker and cannot resume on the ${worker} worker.`);
+  }
+  return model;
+}
+
+export function hydrogenCliArgs(effort, sandbox, mode, sessionId) {
+  if (mode === "review") throw new Error('Native mode: "review" is Codex-only. Use mode: "exec" with sandbox: "read-only" for Hydrogen reviews.');
+  if (!["workspace-write", "read-only"].includes(sandbox)) throw new Error(`Hydrogen does not support sandbox: "${sandbox}".`);
+  if (!["low", "medium", "high", "xhigh"].includes(effort)) throw new Error("Invalid Hydrogen reasoning effort.");
+  return ["--sandbox", "--mode", sandbox === "read-only" ? "plan" : "accept-edits",
+    "--input-format", "stream-json", "--output-format", "stream-json",
+    "--model", `gemini-4-hydrogen-${effort}`, "--effort", effort,
+    ...(sessionId ? ["--conversation", sessionId] : [])];
+}
+
+export function usageDelta(current, previous) {
+  return Object.fromEntries(Object.entries(current).map(([key, value]) =>
+    [key, Math.max(0, value - (previous?.[key] ?? 0))]));
+}
+
 function normalizeSettings(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
-  const model = typeof src.model === "string" ? src.model.trim() : DEFAULT_SETTINGS.model;
+  const savedModel = typeof src.model === "string" ? src.model.trim() : DEFAULT_SETTINGS.model;
+  const model = unsupportedAgyModel(savedModel) ? "" : savedModel;
   const customModelsRaw = Array.isArray(src.custom_models)
     ? src.custom_models
     : DEFAULT_SETTINGS.custom_models;
-  const custom_models = dedupeStrings([...customModelsRaw, ...(model ? [model] : []), "Astra6.2"]);
+  const custom_models = dedupeStrings([...customModelsRaw, ...(model ? [model] : [])]).filter((name) => !unsupportedAgyModel(name));
 
   const rawEffort = typeof src.reasoning_effort === "string" ? src.reasoning_effort.trim() : "";
   const reasoning_effort = rawEffort === "" || VALID_EFFORT_SET.has(rawEffort) ? rawEffort : "";
@@ -121,6 +176,7 @@ function normalizeSettings(raw) {
     custom_models,
     reasoning_effort,
     sandbox,
+    auto_review: typeof src.auto_review === "boolean" ? src.auto_review : DEFAULT_SETTINGS.auto_review,
     subagent_policy,
     max_threads,
     profile,
@@ -163,6 +219,12 @@ export function savePluginSettings(patch = {}) {
     }
     next.sandbox = val;
   }
+  if (Object.prototype.hasOwnProperty.call(patch, "auto_review")) {
+    if (typeof patch.auto_review !== "boolean") {
+      throw new Error("auto_review must be a boolean.");
+    }
+    next.auto_review = patch.auto_review;
+  }
   if (Object.prototype.hasOwnProperty.call(patch, "subagent_policy")) {
     const val = typeof patch.subagent_policy === "string" ? patch.subagent_policy.trim() : "";
     if (!VALID_SUBAGENT_POLICIES.has(val)) {
@@ -191,10 +253,10 @@ export function savePluginSettings(patch = {}) {
       next.model = patch.add_custom_model.trim();
     }
   }
+  if (unsupportedAgyModel(next.model) || unsupportedAgyModel(patch.add_custom_model)) throw new Error("Only Hydrogen models are supported by the agy worker.");
   next.custom_models = dedupeStrings([
     ...(next.model ? [next.model] : []),
     ...customModels,
-    "Astra6.2",
   ]);
   next.updated_at = new Date().toISOString();
 
@@ -420,7 +482,7 @@ export function inspectCodexEnvironment() {
     ...cacheModels,
     ...(parsedConfig.defaults.model ? [parsedConfig.defaults.model] : []),
     ...BUILTIN_FALLBACK_MODELS,
-  ]);
+  ]).filter((model) => !unsupportedAgyModel(model));
 
   return {
     codex_home: CODEX_HOME,
@@ -449,232 +511,160 @@ function getJobFilePath(jobId) {
   return path.join(JOBS_DIR, `${jobId}.json`);
 }
 
-function pruneStoredJobs() {
-  try {
-    const files = fs
-      .readdirSync(JOBS_DIR)
-      .filter((f) => f.endsWith(".json"))
-      .map((f) => {
-        const fullPath = path.join(JOBS_DIR, f);
-        try {
-          const parsed = JSON.parse(fs.readFileSync(fullPath, "utf8"));
-          return { fullPath, status: parsed.status, started_at: Number(parsed.started_at) || 0 };
-        } catch {
-          return { fullPath, status: "failed", started_at: 0 };
-        }
-      });
-
-    if (files.length <= MAX_STORED_JOBS) {
-      return;
-    }
-    files.sort((a, b) => a.started_at - b.started_at);
-    let excess = files.length - MAX_STORED_JOBS;
-    for (const item of files) {
-      if (excess <= 0) break;
-      if (item.status !== "running") {
-        try {
-          fs.unlinkSync(item.fullPath);
-          excess -= 1;
-        } catch {}
-      }
-    }
-  } catch {}
-}
-
 export function writeJobSnapshot(jobData) {
   const filePath = getJobFilePath(jobData?.job_id);
   if (!filePath) return;
   atomicWriteJson(filePath, jobData);
-  pruneStoredJobs();
 }
 
-export function readJobSnapshot(jobId) {
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function normalizeJobLiveness(job, { persist = true } = {}) {
+  if (job?.status !== "running") return job;
+  const pid = Number(job.pid);
+  if (!Number.isInteger(pid) || pid <= 0 || isPidAlive(pid)) return job;
+
+  job.status = "interrupted";
+  job.finished_at = job.finished_at || Date.now();
+  job.elapsed_seconds =
+    Math.round(((job.finished_at - (Number(job.started_at) || job.finished_at)) / 1000) * 10) / 10;
+  if (!job.stderr_tail) {
+    job.stderr_tail = "Process exited unexpectedly (e.g. MCP server restart). Resume via session_id.";
+  }
+  if (job.kind !== "agy") job.usage ??= recoverRolloutUsage(job, path.join(CODEX_HOME, "sessions"));
+  if (persist) writeJobSnapshot(job);
+  return job;
+}
+
+export function readJobSnapshot(jobId, { checkLiveness = true, readOnly = false } = {}) {
   const filePath = getJobFilePath(jobId);
   if (!filePath || !fs.existsSync(filePath)) {
     return null;
   }
   try {
-    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const job = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return checkLiveness ? normalizeJobLiveness(job, { persist: !readOnly }) : job;
   } catch {
     return null;
   }
 }
 
-function readTailUtf8(filePath, maxBytes = 16384) {
-  let fd;
-  try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size === 0) return { text: "", truncated: false, mtimeMs: stat.mtimeMs };
-    const start = Math.max(0, stat.size - maxBytes);
-    const len = stat.size - start;
-    const buf = Buffer.allocUnsafe(len);
-    fd = fs.openSync(filePath, "r");
-    const bytesRead = fs.readSync(fd, buf, 0, len, start);
-    return {
-      text: buf.toString("utf8", 0, bytesRead),
-      truncated: start > 0,
-      mtimeMs: stat.mtimeMs,
-    };
-  } catch {
-    return { text: "", truncated: false, mtimeMs: 0 };
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {}
+export function resolveConversationId(explicitId, meta) {
+  const candidates = [
+    explicitId,
+    meta?.["antigravity.google/root_conversation_id"],
+    meta?.["antigravity.google/conversation_id"],
+    meta?.["com.google.antigravity/root_conversation_id"],
+    meta?.["com.google.antigravity/conversation_id"],
+    meta?.rootConversationId,
+    meta?.conversationId,
+  ];
+  for (const val of candidates) {
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
     }
   }
+  return "";
 }
 
-function isCodexToolCall(tc) {
-  if (!tc || typeof tc !== "object") return false;
-  const name = typeof tc.name === "string" ? tc.name : "";
-  if (name === "codex" || name.endsWith("_codex")) return true;
-  if (name === "call_mcp_tool") {
-    const toolName = tc.args?.ToolName || tc.args?.toolName;
-    if (toolName === "codex") return true;
-  }
-  return false;
-}
+// Keep only the fields needed for sorting and totals between panel polls.
+// A second process can update a terminal snapshot when cancellation finishes.
+const historyIndex = new Map();
 
-function scoreTranscriptToolCall(tc, toolArgs) {
-  if (!isCodexToolCall(tc)) return 0;
-  let score = 1;
-  let callArgs = tc.name === "call_mcp_tool" ? tc.args?.Arguments : tc.args;
-  if (typeof callArgs === "string") {
-    try {
-      callArgs = JSON.parse(callArgs);
-    } catch {}
-  }
-
-  const promptSnippet = typeof toolArgs?.prompt === "string" ? toolArgs.prompt.trim().slice(0, 40) : "";
-  const targetCwd = typeof toolArgs?.cwd === "string" ? toolArgs.cwd.trim() : "";
-
-  if (promptSnippet) {
-    const callPrompt = typeof callArgs?.prompt === "string" ? callArgs.prompt : "";
-    if (callPrompt && callPrompt.includes(promptSnippet)) {
-      score += 4;
-    } else if (JSON.stringify(tc.args || {}).includes(JSON.stringify(promptSnippet).slice(1, -1))) {
-      score += 4;
-    }
-  }
-  if (targetCwd) {
-    const callCwd = typeof callArgs?.cwd === "string" ? callArgs.cwd.trim() : "";
-    if (callCwd && path.resolve(callCwd) === path.resolve(targetCwd)) {
-      score += 2;
-    }
-  }
-  return score;
-}
-
-export function detectActiveConversationId(toolArgs = {}) {
-  const candidates = [];
-  try {
-    const brainDir = path.join(GEMINI_DIR, "antigravity", "brain");
-    if (fs.existsSync(brainDir)) {
-      for (const entry of fs.readdirSync(brainDir)) {
-        if (!UUID_RE.test(entry)) continue;
-        const transcriptPath = path.join(brainDir, entry, ".system_generated", "logs", "transcript.jsonl");
-        try {
-          if (fs.existsSync(transcriptPath)) {
-            const stat = fs.statSync(transcriptPath);
-            candidates.push({ id: entry, transcriptPath, mtimeMs: stat.mtimeMs });
-          }
-        } catch {}
-      }
-    }
-  } catch {}
-
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-
-  let bestMatchedId = "";
-  let bestScore = 0;
-  for (const cand of candidates.slice(0, 5)) {
-    const { text, truncated } = readTailUtf8(cand.transcriptPath, 16384);
-    if (!text) continue;
-    const lines = text.split(/\r?\n/);
-    if (truncated && lines.length > 0) {
-      lines.shift();
-    }
-    let checkedSteps = 0;
-    for (let i = lines.length - 1; i >= 0 && checkedSteps < 10; i -= 1) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      let step;
-      try {
-        step = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      checkedSteps += 1;
-      if (step?.type === "PLANNER_RESPONSE" && Array.isArray(step.tool_calls)) {
-        for (const tc of step.tool_calls) {
-          const score = scoreTranscriptToolCall(tc, toolArgs);
-          if (score > bestScore) {
-            bestScore = score;
-            bestMatchedId = cand.id;
-          }
-        }
-      }
-    }
-  }
-
-  if (bestMatchedId) {
-    return bestMatchedId;
-  }
-
-  let bestId = candidates[0]?.id || "";
-  let bestMtime = candidates[0]?.mtimeMs || 0;
-
-  try {
-    const convDir = path.join(GEMINI_DIR, "antigravity", "conversations");
-    if (fs.existsSync(convDir)) {
-      for (const entry of fs.readdirSync(convDir)) {
-        const m = /^([0-9a-f-]{36})\.db(?:-wal)?$/i.exec(entry);
-        if (!m || !UUID_RE.test(m[1])) continue;
-        try {
-          const stat = fs.statSync(path.join(convDir, entry));
-          if (stat.mtimeMs > bestMtime) {
-            bestMtime = stat.mtimeMs;
-            bestId = m[1];
-          }
-        } catch {}
-      }
-    }
-  } catch {}
-
-  return bestId;
-}
-
-export function resolveConversationId(explicitId, meta, toolArgs = {}) {
-  if (typeof explicitId === "string" && explicitId.trim()) {
-    return explicitId.trim();
-  }
-  if (typeof meta?.conversationId === "string" && meta.conversationId.trim()) {
-    return meta.conversationId.trim();
-  }
-  return detectActiveConversationId(toolArgs);
-}
-
-export function listJobSnapshots(limit = 20, conversationId = "") {
-  ensureDataDirs();
-  const targetConv = typeof conversationId === "string" ? conversationId.trim() : "";
+function readJobHistory(readOnly = false) {
+  if (!readOnly) ensureDataDirs();
   try {
     const items = [];
-    for (const entry of fs.readdirSync(JOBS_DIR)) {
-      if (!entry.endsWith(".json")) continue;
+    const entries = new Set(fs.readdirSync(JOBS_DIR).filter((name) => name.endsWith(".json")));
+    for (const name of historyIndex.keys()) {
+      if (!entries.has(name)) historyIndex.delete(name);
+    }
+    for (const name of entries) {
       try {
-        const parsed = JSON.parse(fs.readFileSync(path.join(JOBS_DIR, entry), "utf8"));
-        if (!parsed || !parsed.job_id) continue;
-        if (targetConv && parsed.conversation_id !== targetConv) continue;
-        items.push(parsed);
+        const file = path.join(JOBS_DIR, name);
+        const { mtimeMs, size, ino } = fs.statSync(file);
+        const cached = historyIndex.get(name);
+        if (cached && cached.mtimeMs === mtimeMs && cached.size === size && cached.ino === ino) {
+          items.push(cached.entry);
+          continue;
+        }
+        const job = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (typeof job?.job_id !== "string" || !job.job_id) continue;
+        const wasRunning = job.status === "running";
+        normalizeJobLiveness(job, { persist: !readOnly });
+        const usage = job.usage;
+        const totalTokens = usage?.total_tokens ??
+          ((Number(usage?.input_tokens) || 0) + (Number(usage?.output_tokens) || 0));
+        const entry = {
+          job_id: job.job_id,
+          session_id: job.session_id,
+          worker: job.worker ?? (job.kind === "agy" ? "agy" : "codex"),
+          started_at: Number(job.started_at) || 0,
+          conversation_id: job.conversation_id,
+          status: job.status,
+          tokens: usage ? Number(totalTokens) || 0 : null,
+        };
+        items.push(entry);
+        if (!wasRunning) historyIndex.set(name, { entry, mtimeMs, size, ino });
       } catch {}
     }
-    items.sort((a, b) => (Number(b.started_at) || 0) - (Number(a.started_at) || 0));
-    return items.slice(0, limit);
+    return items.sort((a, b) => b.started_at - a.started_at || a.job_id.localeCompare(b.job_id));
   } catch {
     return [];
   }
+}
+
+function loadSnapshots(entries, readOnly = false) {
+  return entries.map(({ job_id }) => readJobSnapshot(job_id, { readOnly })).filter(Boolean);
+}
+
+export function sessionHistory(sessionId) {
+  const matches = readJobHistory(true).filter((entry) => entry.session_id === sessionId);
+  const worker = matches[0]?.worker;
+  const measured = worker === "agy" && matches.find((entry) => entry.worker === worker && entry.tokens !== null);
+  const prior = measured && readJobSnapshot(measured.job_id, { readOnly: true });
+  // Legacy agy snapshots stored cumulative session usage in usage.
+  return { worker, cumulativeUsage: prior?.cumulative_usage ?? prior?.usage };
+}
+
+export function listJobSnapshots(limit = 20, conversationId = "", { readOnly = false } = {}) {
+  const targetConv = typeof conversationId === "string" ? conversationId.trim() : "";
+  const entries = readJobHistory(readOnly).filter((job) => !targetConv || job.conversation_id === targetConv);
+  return loadSnapshots(entries.slice(0, limit), readOnly);
+}
+
+export function readJobPage({ scope = "current", conversationId = "", page = 1 } = {}) {
+  const all = readJobHistory();
+  const current = conversationId ? all.filter((job) => job.conversation_id === conversationId) : [];
+  const entries = scope === "all" ? all : current;
+  const totalPages = Math.max(1, Math.ceil(entries.length / JOBS_PER_PAGE));
+  const requested = Number(page);
+  const selected = Number.isSafeInteger(requested) ? Math.max(1, Math.min(requested, totalPages)) : 1;
+  const offset = (selected - 1) * JOBS_PER_PAGE;
+  const totals = { jobs: entries.length, tracked_jobs: 0, running_jobs: 0, tokens: 0 };
+  for (const job of entries) {
+    if (job.status === "running") totals.running_jobs++;
+    if (job.tokens !== null) {
+      totals.tracked_jobs++;
+      totals.tokens += job.tokens;
+    }
+  }
+  return {
+    jobs: loadSnapshots(entries.slice(offset, offset + JOBS_PER_PAGE)),
+    page: selected,
+    page_size: JOBS_PER_PAGE,
+    total_pages: totalPages,
+    totals,
+    counts: { current: current.length, all: all.length },
+  };
 }
 
 export function killPidTree(pid) {
@@ -682,20 +672,22 @@ export function killPidTree(pid) {
     return;
   }
   if (process.platform === "win32") {
+    const killDirectly = () => {
+      try {
+        process.kill(pid);
+      } catch {}
+    };
     try {
       const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
         windowsHide: true,
         stdio: "ignore",
       });
-      killer.on("error", () => {
-        try {
-          process.kill(pid);
-        } catch {}
+      killer.once("error", killDirectly);
+      killer.once("exit", (code) => {
+        if (code !== 0) killDirectly();
       });
     } catch {
-      try {
-        process.kill(pid);
-      } catch {}
+      killDirectly();
     }
   } else {
     try {
@@ -718,6 +710,16 @@ export function requestJobCancel(jobId) {
     writeJobSnapshot(snapshot);
     if (snapshot.pid) {
       killPidTree(Number(snapshot.pid));
+    }
+    if (snapshot.kind !== "agy" && !snapshot.usage && snapshot.session_id) {
+      const usage = recoverRolloutUsage(snapshot, path.join(CODEX_HOME, "sessions"));
+      // The MCP may have finalized the job while the rollout was being read.
+      const latest = readJobSnapshot(jobId, { checkLiveness: false });
+      if (latest?.status === "cancelled" && !latest.usage && usage) {
+        latest.usage = usage;
+        writeJobSnapshot(latest);
+      }
+      return latest ?? snapshot;
     }
   }
   return snapshot;

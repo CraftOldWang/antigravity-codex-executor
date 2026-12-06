@@ -8,7 +8,7 @@ import { Response, SidecarApp } from "sidecar_sdk";
 import {
   clearFinishedJobs,
   inspectCodexEnvironment,
-  listJobSnapshots,
+  readJobPage,
   readPluginSettings,
   requestJobCancel,
   savePluginSettings,
@@ -22,6 +22,7 @@ const ALLOWED_SETTINGS_KEYS = [
   "add_custom_model",
   "reasoning_effort",
   "sandbox",
+  "auto_review",
   "subagent_policy",
   "max_threads",
   "profile",
@@ -46,7 +47,11 @@ app.api(
         active_conversation_id: activeConversationId,
         settings: readPluginSettings(),
         codex_local: inspectCodexEnvironment(),
-        jobs: listJobSnapshots(30),
+        ...readJobPage({
+          conversationId: activeConversationId,
+          scope: data?.scope,
+          page: data?.page,
+        }),
         updated_at: new Date().toISOString(),
       };
     } catch (err) {
@@ -67,6 +72,9 @@ app.api(
             patch[key] = data[key];
           }
         }
+      }
+      if (patch.auto_review === "true" || patch.auto_review === "false") {
+        patch.auto_review = patch.auto_review === "true";
       }
       const saved = savePluginSettings(patch);
       return {
