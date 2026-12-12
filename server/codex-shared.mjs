@@ -11,7 +11,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { recoverRolloutUsage } from "./codex-rollout-usage.mjs";
+import { StringDecoder } from "node:string_decoder";
+import { findRollout, recoverRolloutUsage } from "./codex-rollout-usage.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(__dirname, "..");
@@ -23,12 +24,16 @@ export const JOBS_DIR = path.join(DATA_DIR, "jobs");
 export const TRACES_FILE = path.join(DATA_DIR, "traces.jsonl");
 export const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
 
+export async function readSubagentDetail(threadId, sessionsDir = path.join(CODEX_HOME, "sessions")) {
+  const { readSubagentRollout } = await import("./codex-subagent-detail.mjs");
+  return readSubagentRollout(threadId, sessionsDir);
+}
+
 export const VALID_SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
-export const VALID_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"];
-export const VALID_EFFORT_SET = new Set(VALID_EFFORTS);
 export const VALID_SUBAGENT_POLICIES = new Set(["default", "auto", "prefer", "off"]);
 
-const BUILTIN_FALLBACK_MODELS = ["gpt-6.2-astra", "gpt-6.2-sol", "hydrogen"];
+const BUILTIN_FALLBACK_MODELS = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"];
+const FALLBACK_REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 
 const DEFAULT_SETTINGS = {
   model: "",
@@ -37,6 +42,8 @@ const DEFAULT_SETTINGS = {
   sandbox: "workspace-write",
   auto_review: false,
   subagent_policy: "auto",
+  subagent_model: "",
+  subagent_reasoning_effort: "",
   max_threads: 0,
   profile: "",
   extra_config: "",
@@ -101,58 +108,49 @@ function dedupeStrings(items) {
   return out;
 }
 
-const hydrogenTier = /^gemini-4-hydrogen-(low|medium|high|xhigh)$/;
-
-export function isHydrogen(model) {
-  return model === "hydrogen" || hydrogenTier.test(model);
+function isRetiredModel(model) {
+  return /^(?:hydrogen$|gemini-4-hydrogen(?:-|$))/i.test(model);
 }
 
-function unsupportedAgyModel(model) {
-  return /^(?:gemini-3\.8-flash|gemini-4-hydrogen|claude|gpt-oss)(?:-|$)/i.test(model) && !isHydrogen(model);
+function isValidSubagentModel(model) {
+  return model === "" || (
+    /^[a-z0-9][a-z0-9._:/@+-]*$/i.test(model) &&
+    !isRetiredModel(model) &&
+    !/^(?:gemini-3\.8-flash|claude|gpt-oss)(?:-|$)|^agy(?:[-:/]|$)/i.test(model)
+  );
 }
 
-export function hydrogenEffort(model, requested) {
-  if (requested === "minimal") return "xhigh";
-  return requested || hydrogenTier.exec(model)?.[1] || "xhigh";
-}
-
-export function resolveWorkerModel(model, explicitModel, priorWorker) {
-  if (!explicitModel && priorWorker === "agy") return "hydrogen";
-  if (!explicitModel && priorWorker === "codex" && isHydrogen(model)) return "";
-  if (unsupportedAgyModel(model)) throw new Error("Only Hydrogen models are supported by the agy worker.");
-  const worker = isHydrogen(model) ? "agy" : "codex";
-  if (priorWorker && priorWorker !== worker) {
-    throw new Error(`This session belongs to the ${priorWorker} worker and cannot resume on the ${worker} worker.`);
+export function validateSubagentModel(value) {
+  if (typeof value !== "string") throw new Error("subagent_model must be a string.");
+  const model = value.trim();
+  if (!isValidSubagentModel(model)) {
+    throw new Error("Invalid subagent_model. Expected a Codex model ID or an empty string.");
   }
   return model;
 }
 
-export function hydrogenCliArgs(effort, sandbox, mode, sessionId) {
-  if (mode === "review") throw new Error('Native mode: "review" is Codex-only. Use mode: "exec" with sandbox: "read-only" for Hydrogen reviews.');
-  if (!["workspace-write", "read-only"].includes(sandbox)) throw new Error(`Hydrogen does not support sandbox: "${sandbox}".`);
-  if (!["low", "medium", "high", "xhigh"].includes(effort)) throw new Error("Invalid Hydrogen reasoning effort.");
-  return ["--sandbox", "--mode", sandbox === "read-only" ? "plan" : "accept-edits",
-    "--input-format", "stream-json", "--output-format", "stream-json",
-    "--model", `gemini-4-hydrogen-${effort}`, "--effort", effort,
-    ...(sessionId ? ["--conversation", sessionId] : [])];
+function normalizeReasoningEffort(value) {
+  if (typeof value !== "string" || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) return null;
+  const effort = value.trim();
+  return !effort || /^[a-z0-9][a-z0-9._-]*$/i.test(effort) ? effort : null;
 }
 
-export function usageDelta(current, previous) {
-  return Object.fromEntries(Object.entries(current).map(([key, value]) =>
-    [key, Math.max(0, value - (previous?.[key] ?? 0))]));
+export function validateReasoningEffort(value, field = "reasoning_effort") {
+  if (typeof value !== "string") throw new Error(`${field} must be a string.`);
+  const effort = normalizeReasoningEffort(value);
+  if (effort === null) throw new Error(`Invalid ${field}. Expected an identifier or an empty string.`);
+  return effort;
 }
 
 function normalizeSettings(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
   const savedModel = typeof src.model === "string" ? src.model.trim() : DEFAULT_SETTINGS.model;
-  const model = unsupportedAgyModel(savedModel) ? "" : savedModel;
+  const model = isRetiredModel(savedModel) ? "" : savedModel;
   const customModelsRaw = Array.isArray(src.custom_models)
     ? src.custom_models
     : DEFAULT_SETTINGS.custom_models;
-  const custom_models = dedupeStrings([...customModelsRaw, ...(model ? [model] : [])]).filter((name) => !unsupportedAgyModel(name));
-
-  const rawEffort = typeof src.reasoning_effort === "string" ? src.reasoning_effort.trim() : "";
-  const reasoning_effort = rawEffort === "" || VALID_EFFORT_SET.has(rawEffort) ? rawEffort : "";
+  const custom_models = dedupeStrings([...customModelsRaw, model]).filter((name) => !isRetiredModel(name));
+  const reasoning_effort = normalizeReasoningEffort(src.reasoning_effort) ?? "";
 
   const rawSandbox = typeof src.sandbox === "string" ? src.sandbox.trim() : "";
   const sandbox = VALID_SANDBOXES.has(rawSandbox) ? rawSandbox : DEFAULT_SETTINGS.sandbox;
@@ -161,6 +159,9 @@ function normalizeSettings(raw) {
   const subagent_policy = VALID_SUBAGENT_POLICIES.has(rawPolicy)
     ? rawPolicy
     : DEFAULT_SETTINGS.subagent_policy;
+  const rawSubagentModel = typeof src.subagent_model === "string" ? src.subagent_model.trim() : "";
+  const subagent_model = isValidSubagentModel(rawSubagentModel) ? rawSubagentModel : "";
+  const subagent_reasoning_effort = normalizeReasoningEffort(src.subagent_reasoning_effort) ?? "";
 
   const parsedThreads = Number.parseInt(String(src.max_threads ?? 0), 10);
   const max_threads = Number.isFinite(parsedThreads)
@@ -178,6 +179,8 @@ function normalizeSettings(raw) {
     sandbox,
     auto_review: typeof src.auto_review === "boolean" ? src.auto_review : DEFAULT_SETTINGS.auto_review,
     subagent_policy,
+    subagent_model,
+    subagent_reasoning_effort,
     max_threads,
     profile,
     extra_config,
@@ -206,11 +209,7 @@ export function savePluginSettings(patch = {}) {
     next.model = typeof patch.model === "string" ? patch.model.trim() : "";
   }
   if (Object.prototype.hasOwnProperty.call(patch, "reasoning_effort")) {
-    const val = typeof patch.reasoning_effort === "string" ? patch.reasoning_effort.trim() : "";
-    if (val !== "" && !VALID_EFFORT_SET.has(val)) {
-      throw new Error(`Invalid reasoning_effort '${val}'. Expected one of: ${VALID_EFFORTS.join(", ")}, or empty.`);
-    }
-    next.reasoning_effort = val;
+    next.reasoning_effort = validateReasoningEffort(patch.reasoning_effort);
   }
   if (Object.prototype.hasOwnProperty.call(patch, "sandbox")) {
     const val = typeof patch.sandbox === "string" ? patch.sandbox.trim() : "";
@@ -231,6 +230,12 @@ export function savePluginSettings(patch = {}) {
       throw new Error(`Invalid subagent_policy '${val}'.`);
     }
     next.subagent_policy = val;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, "subagent_model")) {
+    next.subagent_model = validateSubagentModel(patch.subagent_model);
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, "subagent_reasoning_effort")) {
+    next.subagent_reasoning_effort = validateReasoningEffort(patch.subagent_reasoning_effort, "subagent_reasoning_effort");
   }
   if (Object.prototype.hasOwnProperty.call(patch, "max_threads")) {
     const num = Number.parseInt(String(patch.max_threads), 10);
@@ -253,7 +258,6 @@ export function savePluginSettings(patch = {}) {
       next.model = patch.add_custom_model.trim();
     }
   }
-  if (unsupportedAgyModel(next.model) || unsupportedAgyModel(patch.add_custom_model)) throw new Error("Only Hydrogen models are supported by the agy worker.");
   next.custom_models = dedupeStrings([
     ...(next.model ? [next.model] : []),
     ...customModels,
@@ -353,42 +357,52 @@ function parseSimpleCodexConfigToml(text) {
   };
 }
 
-function extractModelIdsFromJson(node, out = []) {
-  if (!node || typeof node !== "object") {
-    return out;
+function addCachedModel(models, slug, details) {
+  if (!models.has(slug)) models.set(slug, null);
+  if (models.get(slug) || !details || typeof details !== "object") return;
+  const default_effort = normalizeReasoningEffort(details.default_reasoning_level) ?? "";
+  const visibility = typeof details.visibility === "string" ? details.visibility : "";
+  const levels = [];
+  const seenEfforts = new Set();
+  for (const level of Array.isArray(details.supported_reasoning_levels) ? details.supported_reasoning_levels : []) {
+    const effort = normalizeReasoningEffort(level?.effort);
+    if (!effort || seenEfforts.has(effort)) continue;
+    seenEfforts.add(effort);
+    levels.push({ effort, description: typeof level.description === "string" ? level.description : "" });
   }
+  if (default_effort || levels.length || visibility) {
+    models.set(slug, { default_effort, levels, visibility });
+  }
+}
+
+function extractCachedModels(node, models) {
+  if (!node || typeof node !== "object") return;
   if (Array.isArray(node)) {
     for (const item of node) {
-      if (typeof item === "string" && /^[A-Za-z0-9._:/-]{2,80}$/.test(item)) {
-        out.push(item);
-      } else if (item && typeof item === "object") {
-        const slug = item.slug || item.id || item.model || item.name;
-        if (typeof slug === "string" && /^[A-Za-z0-9._:/-]{2,80}$/.test(slug)) {
-          out.push(slug);
-        } else {
-          extractModelIdsFromJson(item, out);
-        }
+      const slug = typeof item === "string" ? item : item?.slug || item?.id || item?.model || item?.name;
+      if (typeof slug === "string" && /^[A-Za-z0-9._:/-]{2,80}$/.test(slug) && !isRetiredModel(slug)) {
+        addCachedModel(models, slug, item);
+      } else {
+        extractCachedModels(item, models);
       }
     }
-    return out;
+    return;
   }
 
   if (Array.isArray(node.models)) {
-    extractModelIdsFromJson(node.models, out);
-  }
-  if (node.models && typeof node.models === "object" && !Array.isArray(node.models)) {
-    for (const key of Object.keys(node.models)) {
-      if (/^[A-Za-z0-9._:/-]{2,80}$/.test(key)) {
-        out.push(key);
+    extractCachedModels(node.models, models);
+  } else if (node.models && typeof node.models === "object") {
+    for (const [slug, details] of Object.entries(node.models)) {
+      if (/^[A-Za-z0-9._:/-]{2,80}$/.test(slug) && !isRetiredModel(slug)) {
+        addCachedModel(models, slug, details);
       }
     }
   }
   for (const [key, val] of Object.entries(node)) {
     if (key !== "models" && val && typeof val === "object") {
-      extractModelIdsFromJson(val, out);
+      extractCachedModels(val, models);
     }
   }
-  return out;
 }
 
 function readCachedModels() {
@@ -408,14 +422,14 @@ function readCachedModels() {
     }
   } catch {}
 
-  const found = [];
+  const models = new Map();
   for (const filePath of candidates) {
     try {
       const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-      extractModelIdsFromJson(parsed, found);
+      extractCachedModels(parsed, models);
     } catch {}
   }
-  return dedupeStrings(found);
+  return models;
 }
 
 function readCustomSubagents() {
@@ -476,20 +490,25 @@ export function inspectCodexEnvironment() {
   }
 
   const cacheModels = readCachedModels();
+  const model_capabilities = Object.fromEntries([...cacheModels].filter(([, capabilities]) => capabilities));
+  const cachedEfforts = dedupeStrings(
+    Object.values(model_capabilities).flatMap(({ levels }) => levels.map(({ effort }) => effort)),
+  );
   const customSubagents = readCustomSubagents();
   const available_models = dedupeStrings([
     ...settings.custom_models,
-    ...cacheModels,
-    ...(parsedConfig.defaults.model ? [parsedConfig.defaults.model] : []),
+    ...cacheModels.keys(),
+    parsedConfig.defaults.model,
     ...BUILTIN_FALLBACK_MODELS,
-  ]).filter((model) => !unsupportedAgyModel(model));
+  ]).filter((model) => !isRetiredModel(model));
 
   return {
     codex_home: CODEX_HOME,
     config_readable,
     config_defaults: parsedConfig.defaults,
     available_models,
-    reasoning_efforts: VALID_EFFORTS,
+    model_capabilities,
+    reasoning_efforts: cachedEfforts.length ? cachedEfforts : [...FALLBACK_REASONING_EFFORTS],
     custom_subagents: customSubagents,
     profiles: parsedConfig.profiles,
     providers: parsedConfig.providers,
@@ -527,8 +546,12 @@ export function isPidAlive(pid) {
   }
 }
 
+export function isLegacyJobSnapshot(job) {
+  return job?.worker === "agy" || job?.kind === "agy";
+}
+
 function normalizeJobLiveness(job, { persist = true } = {}) {
-  if (job?.status !== "running") return job;
+  if (job?.status !== "running" || isLegacyJobSnapshot(job)) return job;
   const pid = Number(job.pid);
   if (!Number.isInteger(pid) || pid <= 0 || isPidAlive(pid)) return job;
 
@@ -539,7 +562,7 @@ function normalizeJobLiveness(job, { persist = true } = {}) {
   if (!job.stderr_tail) {
     job.stderr_tail = "Process exited unexpectedly (e.g. MCP server restart). Resume via session_id.";
   }
-  if (job.kind !== "agy") job.usage ??= recoverRolloutUsage(job, path.join(CODEX_HOME, "sessions"));
+  job.usage ??= recoverRolloutUsage(job, path.join(CODEX_HOME, "sessions"));
   if (persist) writeJobSnapshot(job);
   return job;
 }
@@ -555,6 +578,204 @@ export function readJobSnapshot(jobId, { checkLiveness = true, readOnly = false 
   } catch {
     return null;
   }
+}
+
+function parseRolloutLine(line) {
+  try {
+    return JSON.parse(line);
+  } catch {
+    return null;
+  }
+}
+
+function findSessionRollout(sessionsDir, id, startedAt, searchAll, parentFile) {
+  const suffix = `-${id}.jsonl`;
+  // UUIDv7 embeds the session creation date, which can be much older on resume.
+  const uuid = /^([0-9a-f]{8})-([0-9a-f]{4})-7/i.exec(id);
+  const dates = uuid ? [parseInt(uuid[1] + uuid[2], 16), startedAt] : [startedAt];
+  const directories = new Set(parentFile ? [path.dirname(parentFile)] : []);
+  for (const time of dates) {
+    for (const day of [0, -1, 1]) {
+      const date = new Date(time);
+      date.setDate(date.getDate() + day);
+      directories.add(path.join(sessionsDir, String(date.getFullYear()),
+        String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0")));
+    }
+  }
+  for (const directory of directories) {
+    const file = findRollout(directory, suffix);
+    if (file) return file;
+  }
+  return searchAll ? findRollout(sessionsDir, suffix) : null;
+}
+
+const SUBAGENT_METADATA_BYTES = 32 * 1024;
+const TERMINAL_SUBAGENT_STATUSES = new Set(["completed", "failed", "errored", "error", "shutdown", "closed", "cancelled", "interrupted"]);
+
+function readSubagentMetadata(file) {
+  const buffer = Buffer.alloc(SUBAGENT_METADATA_BYTES);
+  const fd = fs.openSync(file, "r");
+  let length;
+  try {
+    length = fs.readSync(fd, buffer, 0, buffer.length, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  const metadata = {};
+  for (const line of buffer.toString("utf8", 0, length).split("\n")) {
+    if (!line.includes('"session_meta"') && !line.includes('"turn_context"')) continue;
+    const record = parseRolloutLine(line);
+    const data = record?.payload;
+    if (record?.type === "session_meta" && data) {
+      const spawn = data.source?.subagent?.thread_spawn;
+      metadata.nickname ||= data.agent_nickname || spawn?.agent_nickname;
+      metadata.agent_path ||= data.agent_path || spawn?.agent_path;
+      metadata.model ||= data.model;
+    }
+    if (record?.type === "turn_context") metadata.model ||= data?.model;
+  }
+  return metadata;
+}
+
+function mergeSubagent(agent, fields, { fillMissing = false, allowRestart = false } = {}) {
+  let changed = false;
+  for (const key of ["nickname", "agent_path", "model", "status"]) {
+    const value = fields[key];
+    if (typeof value !== "string" || !value || value === agent[key]) continue;
+    if (fillMissing && agent[key]) continue;
+    if (key === "status" && agent.status && !allowRestart) {
+      if (value === "interacted" || value === "spawned") continue;
+      if (value === "started" && agent.status === "running") continue;
+      // A historical spawn or a late interaction must not undo a terminal state.
+      if (TERMINAL_SUBAGENT_STATUSES.has(agent.status) &&
+          (!TERMINAL_SUBAGENT_STATUSES.has(value) || value === "completed")) continue;
+    }
+    agent[key] = value;
+    changed = true;
+  }
+  return changed;
+}
+
+export function updateCollabSubagents(subagents, item) {
+  if (item.type === "subAgentActivity") {
+    const id = item.agentThreadId;
+    if (typeof id !== "string" || !id) return;
+    let agent = subagents.find((a) => a.id === id);
+    if (!agent) subagents.push(agent = { id });
+    mergeSubagent(agent, { agent_path: item.agentPath, model: item.model, status: item.kind });
+    return;
+  }
+  const states = item.agentsStates ?? item.agents_states ?? {};
+  const receivers = item.receiverThreadIds ?? item.receiver_thread_ids ?? [];
+  const spawn = item.tool === "spawnAgent" || item.tool === "spawn_agent";
+  const resume = item.tool === "resumeAgent" || item.tool === "resume_agent";
+  for (const id of new Set([...receivers, ...Object.keys(states)])) {
+    if (typeof id !== "string" || !id || id === item.senderThreadId) continue;
+    let agent = subagents.find((a) => a.id === id);
+    if (!agent && (spawn || item.type === "collabAgentToolCall")) {
+      subagents.push(agent = { id, status: "spawned" });
+    }
+    if (agent) mergeSubagent(agent, { model: item.model, ...states[id] }, { allowRestart: resume });
+  }
+}
+
+export function createSubagentRolloutReader(job, sessionsDir = path.join(CODEX_HOME, "sessions")) {
+  let rolloutFile;
+  let rolloutByteOffset = 0;
+  let rolloutTail = "";
+  let decoder = new StringDecoder("utf8");
+  let nextSearchAt = 0;
+  let searchedSession;
+  const metadataChecked = new Set();
+
+  function resolveRollout(final) {
+    if (rolloutFile || !job.session_id) return;
+    const now = Date.now();
+    const firstSearch = searchedSession !== job.session_id;
+    if (!final && !firstSearch && now < nextSearchAt) return;
+    nextSearchAt = now + 10000;
+    searchedSession = job.session_id;
+    rolloutFile = findSessionRollout(sessionsDir, job.session_id, job.started_at, firstSearch);
+  }
+
+  if (job.kind === "resume" && job.session_id) {
+    // Capture the append position before starting the CLI for a known session.
+    resolveRollout(false);
+    try {
+      if (rolloutFile) rolloutByteOffset = fs.statSync(rolloutFile).size;
+    } catch {}
+  }
+
+  function applyLine(line) {
+    if (!line.includes('"SubAgentActivity"') && !line.includes('"task_started"')) return false;
+    const record = parseRolloutLine(line);
+    if (record?.type !== "event_msg" || !(Date.parse(record.timestamp) >= job.started_at)) return false;
+    const data = record.payload;
+    if (data?.type === "task_started" && typeof data.turn_id === "string" &&
+        (!data.thread_id || data.thread_id === job.session_id)) {
+      // With --last, the session ID is only available after the worker starts.
+      job.turn_id ||= data.turn_id;
+      return false;
+    }
+    const item = data?.item;
+    if (data?.type !== "item_completed" || item?.type !== "SubAgentActivity" ||
+        data.thread_id !== job.session_id || !job.turn_id || data.turn_id !== job.turn_id ||
+        typeof item.agent_thread_id !== "string" || !item.agent_thread_id) return false;
+    let agent = job.subagents.find(({ id }) => id === item.agent_thread_id);
+    const discovered = !agent;
+    if (!agent) {
+      agent = { id: item.agent_thread_id };
+      job.subagents.push(agent);
+    }
+    return mergeSubagent(agent, { ...item, status: item.kind }) || discovered;
+  }
+
+  function refresh({ final = false } = {}) {
+    let changed = false;
+    try {
+      resolveRollout(final);
+      const size = rolloutFile ? fs.statSync(rolloutFile).size : 0;
+      if (size < rolloutByteOffset) {
+        rolloutByteOffset = 0;
+        rolloutTail = "";
+        decoder = new StringDecoder("utf8");
+      }
+      if (size > rolloutByteOffset) {
+        const buffer = Buffer.alloc(Math.min(size - rolloutByteOffset, 64 * 1024));
+        const fd = fs.openSync(rolloutFile, "r");
+        try {
+          while (rolloutByteOffset < size) {
+            const length = Math.min(buffer.length, size - rolloutByteOffset);
+            const bytesRead = fs.readSync(fd, buffer, 0, length, rolloutByteOffset);
+            if (!bytesRead) break;
+            rolloutByteOffset += bytesRead;
+            const lines = decoder.write(buffer.subarray(0, bytesRead)).split("\n");
+            lines[0] = rolloutTail + lines[0];
+            rolloutTail = lines.pop();
+            for (const line of lines) changed = applyLine(line) || changed;
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+      if (final && rolloutTail) changed = applyLine(rolloutTail) || changed;
+    } catch {
+      // The worker can create, rotate, or still be writing the rollout.
+    }
+    for (const agent of job.subagents) {
+      if (metadataChecked.has(agent.id)) continue;
+      metadataChecked.add(agent.id);
+      try {
+        const file = findSessionRollout(sessionsDir, agent.id, job.started_at, false, rolloutFile);
+        if (file) changed = mergeSubagent(agent, readSubagentMetadata(file), { fillMissing: true }) || changed;
+      } catch {
+        // Metadata is best effort and each child gets one attempt.
+      }
+    }
+    return changed;
+  }
+
+  return { refresh };
 }
 
 export function resolveConversationId(explicitId, meta) {
@@ -605,8 +826,6 @@ function readJobHistory(readOnly = false) {
           ((Number(usage?.input_tokens) || 0) + (Number(usage?.output_tokens) || 0));
         const entry = {
           job_id: job.job_id,
-          session_id: job.session_id,
-          worker: job.worker ?? (job.kind === "agy" ? "agy" : "codex"),
           started_at: Number(job.started_at) || 0,
           conversation_id: job.conversation_id,
           status: job.status,
@@ -624,15 +843,6 @@ function readJobHistory(readOnly = false) {
 
 function loadSnapshots(entries, readOnly = false) {
   return entries.map(({ job_id }) => readJobSnapshot(job_id, { readOnly })).filter(Boolean);
-}
-
-export function sessionHistory(sessionId) {
-  const matches = readJobHistory(true).filter((entry) => entry.session_id === sessionId);
-  const worker = matches[0]?.worker;
-  const measured = worker === "agy" && matches.find((entry) => entry.worker === worker && entry.tokens !== null);
-  const prior = measured && readJobSnapshot(measured.job_id, { readOnly: true });
-  // Legacy agy snapshots stored cumulative session usage in usage.
-  return { worker, cumulativeUsage: prior?.cumulative_usage ?? prior?.usage };
 }
 
 export function listJobSnapshots(limit = 20, conversationId = "", { readOnly = false } = {}) {
@@ -668,7 +878,7 @@ export function readJobPage({ scope = "current", conversationId = "", page = 1 }
 }
 
 export function killPidTree(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) {
+  if (!Number.isInteger(pid) || pid <= 1) {
     return;
   }
   if (process.platform === "win32") {
@@ -690,9 +900,13 @@ export function killPidTree(pid) {
       killDirectly();
     }
   } else {
+    // Each POSIX job runs in its own process group. Older workers and
+    // non-detached callers have only a PID.
     try {
-      process.kill(pid, "SIGTERM");
-    } catch {}
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try { process.kill(pid, "SIGKILL"); } catch {}
+    }
   }
 }
 
@@ -701,6 +915,7 @@ export function requestJobCancel(jobId) {
   if (!snapshot) {
     return null;
   }
+  if (isLegacyJobSnapshot(snapshot)) return snapshot;
   if (snapshot.status === "running") {
     snapshot.status = "cancelled";
     snapshot.cancel_requested = true;
@@ -711,7 +926,7 @@ export function requestJobCancel(jobId) {
     if (snapshot.pid) {
       killPidTree(Number(snapshot.pid));
     }
-    if (snapshot.kind !== "agy" && !snapshot.usage && snapshot.session_id) {
+    if (!snapshot.usage && snapshot.session_id) {
       const usage = recoverRolloutUsage(snapshot, path.join(CODEX_HOME, "sessions"));
       // The MCP may have finalized the job while the rollout was being read.
       const latest = readJobSnapshot(jobId, { checkLiveness: false });

@@ -5,11 +5,15 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Response, SidecarApp } from "sidecar_sdk";
+import { JOB_CONTROL_UNACKNOWLEDGED, requestJobControl } from "../../server/codex-job-control.mjs";
 import {
   clearFinishedJobs,
   inspectCodexEnvironment,
+  isLegacyJobSnapshot,
   readJobPage,
+  readJobSnapshot,
   readPluginSettings,
+  readSubagentDetail,
   requestJobCancel,
   savePluginSettings,
 } from "../../server/codex-shared.mjs";
@@ -24,6 +28,8 @@ const ALLOWED_SETTINGS_KEYS = [
   "sandbox",
   "auto_review",
   "subagent_policy",
+  "subagent_model",
+  "subagent_reasoning_effort",
   "max_threads",
   "profile",
   "extra_config",
@@ -62,6 +68,19 @@ app.api(
 );
 
 app.api(
+  "/api/subagent",
+  async (data) => {
+    try {
+      const detail = await readSubagentDetail(data?.id);
+      return detail ? { ok: true, detail } : { ok: false, error: "找不到该子代理的执行记录" };
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  },
+  "GET",
+);
+
+app.api(
   "/api/settings",
   (data) => {
     try {
@@ -89,29 +108,46 @@ app.api(
   "GET",
 );
 
-app.api(
-  "/api/job-action",
-  (data) => {
-    try {
-      const action = data?.action;
-      if (action === "cancel" && data?.job_id) {
-        const job = requestJobCancel(data.job_id);
-        if (!job) {
-          return { ok: false, error: `Unknown job_id: ${data.job_id}` };
+async function handleJobAction(data) {
+  try {
+    const action = data?.action;
+    if (action === "cancel" || action === "steer") {
+      const jobId = data?.job_id;
+      const job = typeof jobId === "string" ? readJobSnapshot(jobId, { checkLiveness: false }) : null;
+      if (!job) return { ok: false, error: "找不到该任务" };
+      const runningAppServerJob = !isLegacyJobSnapshot(job) && job.status === "running" && job.backend === "app-server";
+      if (action === "steer") {
+        const prompt = typeof data?.prompt === "string" ? data.prompt.trim() : "";
+        if (!prompt) return { ok: false, error: "请输入追加指令" };
+        if (!runningAppServerJob || !job.session_id || !job.turn_id) {
+          return { ok: false, error: "当前任务无法接收追加指令" };
         }
-        return { ok: true, job };
+        return { ok: true, job: await requestJobControl(jobId, action, prompt) };
       }
-      if (action === "clear") {
-        const convId = typeof data?.conversation_id === "string" ? data.conversation_id.trim() : "";
-        clearFinishedJobs(convId);
-        return { ok: true };
+      if (runningAppServerJob) {
+        try {
+          return { ok: true, job: await requestJobControl(jobId, action) };
+        } catch (err) {
+          if (err?.code !== JOB_CONTROL_UNACKNOWLEDGED) throw err;
+        }
       }
-      return { ok: false, error: "unknown action" };
-    } catch (err) {
-      return { ok: false, error: err?.message || String(err) };
+      const cancelled = requestJobCancel(jobId);
+      return cancelled ? { ok: true, job: cancelled } : { ok: false, error: "找不到该任务" };
     }
-  },
-  "GET",
-);
+    if (action === "clear") {
+      const convId = typeof data?.conversation_id === "string" ? data.conversation_id.trim() : "";
+      clearFinishedJobs(convId);
+      return { ok: true };
+    }
+    return { ok: false, error: "unknown action" };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+app.api("/api/job-action", handleJobAction, "POST");
+app.api("/api/job-action", (data) => data?.action === "steer"
+  ? { ok: false, error: "请使用 POST 提交追加指令" }
+  : handleJobAction(data), "GET");
 
 app.run();

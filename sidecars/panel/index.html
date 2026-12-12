@@ -110,7 +110,7 @@
   }
   button { padding: 3px 8px; color: var(--dim); cursor: pointer; white-space: nowrap; }
   button:hover { color: var(--fg); border-color: var(--dim); }
-  button:disabled { opacity: .55; cursor: default; }
+  button:disabled, select:disabled { opacity: .55; cursor: default; }
   :is(button, select, input, textarea, summary):focus-visible {
     outline: 1px solid var(--accent);
     outline-offset: 2px;
@@ -195,6 +195,8 @@
   }
   .subagent-badge { font-size: 11px; }
   .job-top button { flex: none; }
+  .job-steer { display: flex; align-items: flex-start; gap: 6px; margin-top: 8px; }
+  .job-steer textarea { flex: 1; }
   .dir {
     color: var(--dim);
     font-size: 11px;
@@ -221,6 +223,16 @@
   }
   .section-preview { margin-left: 6px; }
   .section-body { margin: 5px 0 0; }
+  .subagent-list { margin-left: 10px; }
+  .subagent-item > summary { white-space: normal; overflow-wrap: anywhere; }
+  .subagent-item .dot { display: inline-block; margin-right: 5px; }
+  .subagent-body { margin: 5px 0 8px 10px; }
+  .subagent-body .ev > span:last-child { white-space: pre-wrap; }
+  .subagent-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; }
+  .subagent-meta .dim { flex: 1 1 160px; }
+  .subagent-part { margin-top: 8px; }
+  .subagent-part-title { color: var(--fg); font-size: 12px; }
+  .subagent-markdown .md-toolbar { justify-content: space-between; align-items: center; }
   .md-toolbar { display: flex; justify-content: flex-end; margin-bottom: 4px; }
   .md-view, .md-raw {
     font-size: 12.5px;
@@ -329,6 +341,7 @@
   .timeline { padding-left: 8px; border-left: 1px solid var(--line); }
   .ev { display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 4px; padding: 2px 0; }
   .ev-tag { font-size: 10px; }
+  .ev-steer > span:last-child { white-space: pre-wrap; }
   .err { color: var(--err); }
   .detail-text { white-space: pre-wrap; }
   .empty { color: var(--dim); margin: 8px 0; }
@@ -367,7 +380,7 @@
     <div class="field">
       <label for="cfg-custom-model">自定义模型</label>
       <div class="inline">
-        <input id="cfg-custom-model" type="text" placeholder="自定义模型名，如 gpt-6.2-astra">
+        <input id="cfg-custom-model" type="text" placeholder="自定义模型名，如 gpt-6.3-astra">
         <button type="button" id="btn-add-model">添加</button>
       </div>
     </div>
@@ -375,11 +388,6 @@
       <span id="effort-label">推理强度</span>
       <div id="effort-tabs" class="tabs" role="group" aria-labelledby="effort-label">
         <button type="button" class="tab" data-effort="" aria-pressed="true">默认</button>
-        <button type="button" class="tab" data-effort="minimal" aria-pressed="false">minimal</button>
-        <button type="button" class="tab" data-effort="low" aria-pressed="false">low</button>
-        <button type="button" class="tab" data-effort="medium" aria-pressed="false">medium</button>
-        <button type="button" class="tab" data-effort="high" aria-pressed="false">high</button>
-        <button type="button" class="tab" data-effort="xhigh" aria-pressed="false">xhigh</button>
       </div>
     </div>
     <div class="field">
@@ -404,6 +412,18 @@
         <option value="8">8</option>
         <option value="12">12</option>
       </select>
+    </div>
+    <div class="field">
+      <label for="cfg-subagent-model">子代理模型</label>
+      <select id="cfg-subagent-model">
+        <option value="">跟随父模型</option>
+      </select>
+    </div>
+    <div class="field">
+      <span id="subagent-effort-label">子代理推理强度</span>
+      <div id="subagent-effort-tabs" class="tabs" role="group" aria-labelledby="subagent-effort-label">
+        <button type="button" class="tab" data-effort="" aria-pressed="true">默认</button>
+      </div>
     </div>
     <div class="field">
       <label for="cfg-sandbox">沙箱</label>
@@ -467,6 +487,7 @@
 <script>
 (() => {
   const POLL_MS = 1500;
+  const fallbackEfforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
   const doFetch = (window.sidecar && window.sidecar.fetch) || fetch;
   const $ = (id) => document.getElementById(id);
   const config = $('config');
@@ -477,9 +498,11 @@
   const selModel = $('cfg-model');
   const inpCustomModel = $('cfg-custom-model');
   const btnAddModel = $('btn-add-model');
-  const effortTabs = $('effort-tabs').querySelectorAll('button');
+  const effortTabs = $('effort-tabs');
   const selSubagent = $('cfg-subagent');
   const selThreads = $('cfg-threads');
+  const selSubagentModel = $('cfg-subagent-model');
+  const subagentEffortTabs = $('subagent-effort-tabs');
   const selSandbox = $('cfg-sandbox');
   const selAutoReview = $('cfg-auto-review');
   const inpProfile = $('cfg-profile');
@@ -495,9 +518,17 @@
     ['running', '运行中'], ['completed', '已完成'], ['interrupted', '已中断'],
     ['cancelled', '已取消'], ['failed', '失败'],
   ]);
-  const kindLabels = new Map([['exec', '执行'], ['resume', '续跑'], ['review', '审查'], ['agy', 'Antigravity CLI']]);
+  const kindLabels = new Map([['exec', '执行'], ['resume', '续跑'], ['review', '审查']]);
+  const autoReviewLabels = new Map([
+    ['inProgress', '审批中'], ['approved', '已通过'], ['denied', '已拒绝'],
+    ['timedOut', '已超时'], ['aborted', '已中止'],
+  ]);
   const openSections = new Set();
   const viewModes = new Map();
+  const subagentDetails = new Map();
+  const steerDrafts = new Map();
+  const pendingSteers = new Set();
+  const pendingCancels = new Set();
   const markdownCopyControl = '.md-copy, .md-file-link';
 
   const params = new URLSearchParams(location.search);
@@ -518,6 +549,7 @@
   let appliedRefreshId = 0;
   let settingsRevision = 0;
   let pendingSettings = 0;
+  let composingSteer = null;
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -806,9 +838,9 @@
     element.hidden = !message;
   }
 
-  async function request(path, args) {
+  async function request(path, args, options) {
     const query = new URLSearchParams(args).toString();
-    const response = await doFetch(query ? `${path}?${query}` : path);
+    const response = await doFetch(query ? `${path}?${query}` : path, options);
     const data = await response.json();
     if (!data.ok) throw new Error(data.error || '请求失败');
     return data;
@@ -837,15 +869,37 @@
     }
   }
 
+  function modelCapability(codexLocal, model) {
+    const capabilities = codexLocal?.model_capabilities;
+    return model && capabilities && Object.hasOwn(capabilities, model) ? capabilities[model] : undefined;
+  }
+
+  function renderEffortTabs(tabs, levels, fallback, selected, defaultEffort, disabled = false) {
+    const choices = new Map([['', defaultEffort ? `默认 · ${defaultEffort}` : '']]);
+    const modelLevels = Array.isArray(levels) && levels.length ? levels : fallback.map((effort) => ({ effort }));
+    for (const { effort, description } of modelLevels) {
+      if (effort) choices.set(effort, description || '');
+    }
+    if (!choices.has(selected)) choices.set(selected, '');
+    const active = document.activeElement;
+    const focusedEffort = active?.parentElement === tabs ? active.dataset.effort : undefined;
+    tabs.innerHTML = [...choices].map(([effort, description]) =>
+      `<button type="button" class="tab" data-effort="${esc(effort)}" aria-pressed="${effort === selected}"${description ? ` title="${esc(description)}"` : ''}${disabled ? ' disabled' : ''}>${esc(effort || '默认')}</button>`,
+    ).join('');
+    if (focusedEffort !== undefined && !disabled) {
+      const buttons = [...tabs.querySelectorAll('button[data-effort]')];
+      (buttons.find((button) => button.dataset.effort === focusedEffort) || buttons[0])?.focus({ preventScroll: true });
+    }
+  }
+
   function renderConfig(settings, codexLocal, force = false) {
     if (!settings) return;
     const defaults = codexLocal?.config_defaults || {};
-    const model = settings.model || defaults.model || '跟随 Codex 默认';
-    const tier = /^gemini-4-hydrogen-(low|medium|high|xhigh)$/.exec(settings.model)?.[1];
-    const effort = tier || (settings.model === 'hydrogen'
-      ? (settings.reasoning_effort && settings.reasoning_effort !== 'minimal' ? settings.reasoning_effort : 'xhigh')
-      : settings.reasoning_effort || defaults.reasoning_effort || '默认');
-    $('active-model').textContent = `${model} · ${effort}`;
+    const model = settings.model || defaults.model || '';
+    const capability = modelCapability(codexLocal, model);
+    const defaultEffort = defaults.reasoning_effort || capability?.default_effort;
+    const effort = settings.reasoning_effort || defaultEffort || '默认';
+    $('active-model').textContent = `${model || '跟随 Codex 默认'} · ${effort}`;
 
     const key = JSON.stringify({ settings, codexLocal });
     const active = document.activeElement;
@@ -853,16 +907,16 @@
     if (!force && (key === lastConfigKey || editing)) return;
     lastConfigKey = key;
 
-    const models = Array.isArray(codexLocal?.available_models) ? [...codexLocal.available_models] : [];
-    if (settings.model && !models.includes(settings.model)) models.push(settings.model);
+    const availableModels = Array.isArray(codexLocal?.available_models) ? codexLocal.available_models : [];
+    const models = [...new Set([...availableModels, ...(settings.model ? [settings.model] : [])])];
+    const environmentEfforts = codexLocal?.reasoning_efforts;
+    const efforts = Array.isArray(environmentEfforts) && environmentEfforts.length ? environmentEfforts : fallbackEfforts;
     selModel.innerHTML = [
       `<option value="">跟随 Codex 默认${defaults.model ? ' · ' + esc(defaults.model) : ''}</option>`,
       ...models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`),
     ].join('');
     selModel.value = settings.model || '';
-    for (const tab of effortTabs) {
-      tab.setAttribute('aria-pressed', String(tab.dataset.effort === (settings.reasoning_effort || '')));
-    }
+    renderEffortTabs(effortTabs, capability?.levels, efforts, settings.reasoning_effort || '', defaultEffort);
     selSubagent.value = settings.subagent_policy || 'auto';
     const threads = String(settings.max_threads ?? 0);
     for (const option of selThreads.querySelectorAll('[data-custom]')) option.remove();
@@ -872,6 +926,18 @@
       selThreads.add(option);
     }
     selThreads.value = threads;
+
+    const subagentModel = settings.subagent_model || '';
+    const subagentModels = [...new Set([...models, ...(subagentModel ? [subagentModel] : [])])];
+    selSubagentModel.innerHTML = [
+      '<option value="">跟随父模型</option>',
+      ...subagentModels.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`),
+    ].join('');
+    selSubagentModel.value = subagentModel;
+    const subagentsOff = selSubagent.value === 'off';
+    selSubagentModel.disabled = subagentsOff;
+    const subagentCapability = modelCapability(codexLocal, subagentModel || model);
+    renderEffortTabs(subagentEffortTabs, subagentCapability?.levels, efforts, settings.subagent_reasoning_effort || '', undefined, subagentsOff);
     selSandbox.value = settings.sandbox || 'workspace-write';
     selAutoReview.value = String(settings.auto_review === true);
 
@@ -900,8 +966,17 @@
     } else if (type === 'mcp_tool_call') {
       tag = 'MCP';
       content = `${event.server || ''}.${event.tool || ''}`;
+    } else if (type === 'steer') {
+      return `<div class="ev ev-steer"><span class="ev-tag">引导</span><span>${esc(event.text)}</span></div>`;
+    } else if (type === 'auto_review') {
+      tag = '审批';
+      content = [autoReviewLabels.get(event.status) || event.status, event.action, event.risk_level].filter(Boolean).join(' · ');
     }
     return `<div class="ev${tag === '错误' ? ' err' : ''}"><span class="ev-tag">${tag}</span><span>${esc(content)}</span></div>`;
+  }
+
+  function isLegacyJob(job) {
+    return job.worker === 'agy' || job.kind === 'agy';
   }
 
   function renderExecution(job) {
@@ -913,6 +988,8 @@
     const cfg = job.effective_config || {};
     const configText = [
       cfg.subagent_policy && `子代理 ${cfg.subagent_policy}`,
+      cfg.subagent_policy !== 'off' && cfg.subagent_model,
+      cfg.subagent_policy !== 'off' && cfg.subagent_reasoning_effort && `子代理推理 ${cfg.subagent_reasoning_effort}`,
       cfg.max_threads > 0 && `${cfg.max_threads} 个并发线程`,
     ].filter(Boolean).join(' · ');
     const activeConvId = getActiveConvId();
@@ -929,23 +1006,30 @@
       ${!events && !diff && !job.stderr_tail ? '<p class="empty">暂无执行记录</p>' : ''}
       ${configText ? `<div class="detail-text">${esc(configText)}</div>` : ''}
       ${conversation ? `<div class="detail-text">${esc(conversation)}</div>` : ''}
-      ${job.session_id ? `<div class="detail-text mono">${job.kind === 'agy' ? 'Antigravity' : 'Codex'} 会话 ${esc(job.session_id)}</div>` : ''}`;
+      ${job.session_id ? `<div class="detail-text mono">${isLegacyJob(job) ? 'Antigravity' : 'Codex'} 会话 ${esc(job.session_id)}</div>` : ''}`;
   }
 
   function sectionText(job, section) {
     return section === 'prompt' ? job.prompt_full || job.prompt_preview || '' : job.summary || '';
   }
 
-  function renderMarkdownContent(text, mode) {
+  function renderMarkdownContent(text, mode, emptyMessage = '暂无任务指令') {
     if (mode === 'source') return `<pre class="md-raw"><code>${esc(text).replace(/\r/g, '&#13;')}</code></pre>`;
-    return text ? `<div class="md-view">${renderMarkdown(text)}</div>` : '<p class="empty">暂无任务指令</p>';
+    return text ? `<div class="md-view">${renderMarkdown(text)}</div>` : `<p class="empty">${emptyMessage}</p>`;
+  }
+
+  function renderMarkdownSection(text, key, options = {}) {
+    const hasToggle = !options.label || !!text;
+    const mode = (hasToggle && viewModes.get(key)) || 'preview';
+    const title = options.label ? `<span class="subagent-part-title">${options.label}</span>` : '';
+    const toggle = hasToggle ? `<button type="button" class="tab" data-view-toggle>${mode === 'preview' ? '源码' : '预览'}</button>` : '';
+    return `<div class="md-toolbar">${title}${toggle}</div>
+      <div class="md-content">${renderMarkdownContent(text, mode, options.emptyMessage)}</div>`;
   }
 
   function renderSectionBody(job, section, key) {
     if (section === 'execution') return renderExecution(job);
-    const mode = viewModes.get(key) || 'preview';
-    return `<div class="md-toolbar"><button type="button" class="tab" data-view-toggle>${mode === 'preview' ? '源码' : '预览'}</button></div>
-      <div class="md-content">${renderMarkdownContent(sectionText(job, section), mode)}</div>`;
+    return renderMarkdownSection(sectionText(job, section), key);
   }
 
   function renderSection(job, section, label, preview = '') {
@@ -993,20 +1077,170 @@
 
   function subagentBadge(subagents) {
     if (!Array.isArray(subagents) || !subagents.length) return '';
-    const details = subagents.map(({ id, status }) => id + ' · ' + (status || '未知')).join('\n');
-    return `<span class="subagent-badge num" title="${esc(details)}">子代理 ×${subagents.length}</span>`;
+    const details = subagents.map(({ id, nickname, agent_path, model, status }) => {
+      const name = [nickname, agent_path].filter(Boolean).join(' / ') || id;
+      return [name, model, status].filter(Boolean).join(' · ');
+    }).join('\n');
+    return `<button type="button" class="subagent-badge num" data-subagent-jump title="${esc(details)}">子代理 ×${subagents.length}</button>`;
+  }
+
+  function subagentStatus(snapshot, detail) {
+    const aliases = {
+      started: 'running', spawned: 'running', interacted: 'running', pending_init: 'running',
+      pending: 'running', errored: 'failed', error: 'failed', shutdown: 'cancelled', closed: 'cancelled',
+    };
+    const reported = aliases[snapshot] || snapshot;
+    if (detail !== 'running' && statusLabels.has(detail)) return detail;
+    return statusLabels.has(reported) ? reported : (detail === 'running' ? detail : undefined);
+  }
+
+  function renderSubagentHeading(agent, detail) {
+    const name = [detail?.nickname || agent.nickname, detail?.agent_path || agent.agent_path]
+      .filter(Boolean).join(' / ') || agent.id;
+    const model = detail?.model || agent.model || '模型未知';
+    const status = subagentStatus(agent.status, detail?.status);
+    const description = esc(`${name} · ${model} · ${statusLabels.get(status) || '未知状态'}`);
+    return `<span title="${description}"><span class="dot ${esc(status)}" aria-hidden="true"></span>${description}</span>`;
+  }
+
+  function subagentMarkdownOptions(part, detail) {
+    if (part === 'prompt') {
+      return { label: '任务指令', emptyMessage: detail.prompt_encrypted ? '任务指令已加密' : '暂无任务指令' };
+    }
+    return { label: 'Codex 回复', emptyMessage: '暂无回复' };
+  }
+
+  function renderSubagentBody(agent, key) {
+    const { detail, error } = subagentDetails.get(key) || {};
+    const model = detail?.model || agent.model;
+    const usage = detail?.usage;
+    const metadata = [
+      model && `模型 ${model}`,
+      detail?.reasoning_effort && `推理 ${detail.reasoning_effort}`,
+      detail?.elapsed_seconds != null && `${numberFormat.format(detail.elapsed_seconds)} 秒`,
+      usage && `${formatTokens(usage.input_tokens || 0)} 输入 · ${formatTokens(usage.cached_input_tokens || 0)} 缓存 · ${formatTokens(usage.output_tokens || 0)} 输出 tokens`,
+    ].filter(Boolean).join(' · ');
+    const header = `<div class="subagent-meta"><span class="dim num">${esc(metadata)}</span><button type="button" data-subagent-refresh>刷新详情</button></div>`;
+    const notice = error ? `<p class="error" role="alert">${esc(error)}</p>` : '';
+    if (detail?.archived) return `${header}${notice}<p class="empty">详情已归档，当前运行环境无法解压。</p>`;
+    if (!detail) return header + (notice || '<p class="empty" role="status">正在加载详情…</p>');
+    const finished = detail.status === 'running' && isTerminalSubagent(agent.status)
+      ? '<p class="empty">子代理已结束，刷新详情可查看最终记录。</p>' : '';
+    const events = Array.isArray(detail.events) ? detail.events.map(renderEvent).join('') : '';
+    const markdown = (part) => `<div class="subagent-part subagent-markdown" data-part="${part}">${renderMarkdownSection(detail[part], `${key}:${part}`, subagentMarkdownOptions(part, detail))}</div>`;
+    return `${header}${notice}${finished}
+      ${markdown('prompt')}
+      <div class="subagent-part"><span class="subagent-part-title">执行过程</span>
+        ${events ? `<div class="timeline">${events}</div>` : '<p class="empty">暂无执行记录</p>'}
+      </div>
+      ${markdown('summary')}`;
+  }
+
+  function renderSubagents(job) {
+    const agents = job.subagents;
+    if (!Array.isArray(agents) || !agents.length) return '';
+    const key = `${job.job_id}:subagents`;
+    const groupOpen = openSections.has(key);
+    const items = agents.map((agent) => {
+      const itemKey = `${job.job_id}:subagent:${agent.id}`;
+      const open = openSections.has(itemKey);
+      return `<details class="job-details subagent-item" data-section="subagent" data-subagent-id="${esc(agent.id)}" data-section-key="${esc(itemKey)}"${open ? ' open' : ''}>
+        <summary>${renderSubagentHeading(agent, subagentDetails.get(itemKey)?.detail)}</summary>
+        <div class="subagent-body">${open && groupOpen ? renderSubagentBody(agent, itemKey) : ''}</div>
+      </details>`;
+    }).join('');
+    return `<details class="job-details" data-section="subagents" data-section-key="${esc(key)}"${groupOpen ? ' open' : ''}>
+      <summary><span>子代理 (${agents.length})</span></summary>
+      <div class="subagent-list">${items}</div>
+    </details>`;
+  }
+
+  function findSubagent(item) {
+    const jobId = item.closest('.job')?.dataset.jobId;
+    const job = latestJobs.find((entry) => entry.job_id === jobId);
+    return Array.isArray(job?.subagents) ? job.subagents.find((agent) => agent.id === item.dataset.subagentId) : undefined;
+  }
+
+  function subagentIsOpen(item) {
+    return item?.open && item.closest('[data-section="subagents"]')?.open;
+  }
+
+  function isTerminalSubagent(status) {
+    const reported = subagentStatus(status);
+    return reported && reported !== 'running';
+  }
+
+  function stopSubagentRequest(key) {
+    const entry = subagentDetails.get(key);
+    entry?.controller?.abort();
+    if (entry) entry.controller = null;
+  }
+
+  function showSubagentBody(item) {
+    const body = item.querySelector('.subagent-body');
+    if (!body.hasChildNodes()) {
+      body.innerHTML = renderSubagentBody(findSubagent(item) || {}, item.dataset.sectionKey);
+    }
+  }
+
+  function repaintSubagent(item, agent) {
+    const key = item.dataset.sectionKey;
+    const active = document.activeElement;
+    const focus = active.closest('.subagent-body')?.closest('[data-subagent-id]') === item
+      ? captureControl(item, active)
+      : null;
+    item.querySelector('summary').innerHTML = renderSubagentHeading(agent, subagentDetails.get(key)?.detail);
+    item.querySelector('.subagent-body').innerHTML = renderSubagentBody(agent, key);
+    restoreControl(item, focus);
+  }
+
+  async function loadSubagent(item, { poll = false, force = false } = {}) {
+    if (document.hidden || !subagentIsOpen(item)) return;
+    const agent = findSubagent(item);
+    if (!agent) return;
+    const key = item.dataset.sectionKey;
+    const entry = subagentDetails.get(key) || {};
+    if (entry.controller) return;
+    if (!force && entry.detail?.archived) return;
+    if (!force && poll && subagentStatus(agent.status, entry.detail?.status) !== 'running') return;
+    if (!force && !poll && isTerminalSubagent(entry.detail?.status)) return;
+
+    const controller = new AbortController();
+    const previous = entry.detail;
+    const previousError = entry.error;
+    entry.controller = controller;
+    subagentDetails.set(key, entry);
+    try {
+      const { detail } = await request('/api/subagent', { id: agent.id }, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      entry.detail = detail;
+      entry.error = '';
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      entry.error = error.message;
+    } finally {
+      if (entry.controller === controller) entry.controller = null;
+    }
+
+    if (previousError !== entry.error || JSON.stringify(previous) !== JSON.stringify(entry.detail)) {
+      const current = [...jobsContainer.querySelectorAll('[data-subagent-id]')]
+        .find((candidate) => candidate.dataset.sectionKey === key);
+      if (current && subagentIsOpen(current)) repaintSubagent(current, findSubagent(current) || agent);
+    }
   }
 
   function renderJob(job, now) {
+    const legacy = isLegacyJob(job);
     const usage = job.usage;
     const cfg = job.effective_config || {};
     const configText = [cfg.model, cfg.reasoning_effort, cfg.sandbox].filter(Boolean).join(' · ');
     const autoReview = job.auto_review === true;
     const running = job.status === 'running';
     const timeRange = jobTimeRange(job, now);
-    const action = running
-      ? `<button type="button" data-cancel="${esc(job.job_id)}">终止任务</button>`
-      : job.session_id && job.kind !== 'agy'
+    const cancelling = pendingCancels.has(job.job_id);
+    const action = legacy ? '' : running
+      ? `<button type="button" data-cancel="${esc(job.job_id)}"${cancelling ? ' disabled' : ''}>${cancelling ? '正在终止…' : '终止任务'}</button>`
+      : job.session_id
         ? `<button type="button" data-resume="${esc(job.resume_command || `codex resume ${job.session_id}`)}">复制续跑命令</button>`
         : '';
     const workspace = job.cwd ? `<div class="dir" title="${esc(job.cwd)}"><bdi>${esc(job.cwd)}</bdi></div>` : '';
@@ -1023,10 +1257,10 @@
           <div class="job-heading">
             <div class="job-meta">
               <span class="job-status"><span class="dot ${esc(job.status)}" aria-hidden="true"></span>${statusLabels.get(job.status) || '未知状态'}</span>
-              <span class="dim">${kindLabels.get(job.kind) || '执行'}</span>
+              <span class="dim">${legacy ? 'Antigravity CLI' : kindLabels.get(job.kind) || '执行'}</span>
               ${timeRange ? `<span class="dim num">${timeRange}</span>` : ''}
               <span class="dim num">${esc(job.elapsed_seconds ?? 0)} 秒</span>
-              ${subagentBadge(job.subagents)}
+              ${legacy ? '' : subagentBadge(job.subagents)}
               ${usage ? `<span class="dim num" title="${usage.partial ? '部分用量 · ' : ''}已缓存 ${numberFormat.format(usage.cached_input_tokens || 0)} 个输入 tokens">${formatTokens(usage.input_tokens || 0)} 输入 · ${formatTokens(usage.output_tokens || 0)} 输出</span>` : ''}
             </div>
             ${configText || autoReview ? `<div class="job-config">
@@ -1038,12 +1272,36 @@
         </header>
         ${workspace}
         ${renderSection(job, 'prompt', '任务指令', oneLine(job.prompt_preview || job.prompt_full))}
-        ${job.summary?.trim() ? renderSection(job, 'reply', (job.worker ?? job.kind) === 'agy' ? 'Hydrogen 回复' : 'Codex 回复', oneLine(job.summary)) : ''}
+        ${job.summary?.trim() ? renderSection(job, 'reply', legacy ? 'Antigravity 回复' : 'Codex 回复', oneLine(job.summary)) : ''}
         ${renderSection(job, 'execution', `执行过程（${commands} 条命令 · ${fileChanges} 次文件改动）`)}
+        ${legacy ? '' : renderSubagents(job)}
+        ${!legacy && running && job.backend === 'app-server' && job.session_id && job.turn_id ? renderSteerForm(job.job_id) : ''}
       </article>`;
   }
 
+  function renderSteerForm(jobId) {
+    const draft = steerDrafts.get(jobId) || '';
+    const pending = pendingSteers.has(jobId);
+    return `<form class="job-steer" data-steer-job="${esc(jobId)}">
+      <textarea rows="1" aria-label="追加指令" placeholder="输入追加指令">
+${esc(draft)}</textarea>
+      <button type="submit"${pending || !draft.trim() ? ' disabled' : ''}>${pending ? '正在发送…' : '追加指令'}</button>
+    </form>`;
+  }
+
+  function jobCard(jobId) {
+    return [...jobsContainer.querySelectorAll('.job')].find((item) => item.dataset.jobId === jobId);
+  }
+
+  function updateSteerButton(form) {
+    const pending = pendingSteers.has(form.dataset.steerJob);
+    const button = form.querySelector('button');
+    button.disabled = pending || !form.querySelector('textarea').value.trim();
+    button.textContent = pending ? '正在发送…' : '追加指令';
+  }
+
   function renderJobs({ jobs, counts, totals, page, total_pages }) {
+    const previousJobs = latestJobs;
     latestJobs = jobs;
     const activeConvId = getActiveConvId();
     jobPage = page;
@@ -1066,7 +1324,7 @@
 
     const now = new Date();
     const key = JSON.stringify([jobs, jobScope, activeConvId, now.toDateString()]);
-    if (key === lastJobsKey) return;
+    if (key === lastJobsKey || composingSteer) return;
     lastJobsKey = key;
 
     // Native toggle events are asynchronous. Capture the live state before replacing the rows.
@@ -1077,31 +1335,71 @@
         if (!ids.has(sectionKey.split(':')[0])) state.delete(sectionKey);
       }
     }
+    for (const job of jobs) {
+      if (job.status !== 'running') steerDrafts.delete(job.job_id);
+    }
+    const subagentKeys = new Set();
+    for (const job of jobs) {
+      if (!Array.isArray(job.subagents)) continue;
+      const previous = previousJobs.find(({ job_id }) => job_id === job.job_id)?.subagents;
+      for (const agent of job.subagents) {
+        const key = `${job.job_id}:subagent:${agent.id}`;
+        subagentKeys.add(key);
+        const oldStatus = Array.isArray(previous) && previous.find(({ id }) => id === agent.id)?.status;
+        if (isTerminalSubagent(oldStatus) && subagentStatus(agent.status) === 'running') {
+          stopSubagentRequest(key);
+          subagentDetails.delete(key);
+        }
+      }
+    }
+    for (const key of subagentDetails.keys()) {
+      if (!subagentKeys.has(key)) {
+        stopSubagentRequest(key);
+        subagentDetails.delete(key);
+      }
+    }
 
     const active = document.activeElement;
     const focusedId = active.closest('.job')?.dataset.jobId;
     const activeDetails = active.closest('.job-details');
     const focusedSection = activeDetails?.dataset.sectionKey;
-    const focusedControl = active.matches('summary') ? 'summary' : '[data-view-toggle]';
-    const focusedCopy = activeDetails && active.matches(markdownCopyControl)
-      ? [...activeDetails.querySelectorAll(markdownCopyControl)].indexOf(active)
-      : -1;
+    const focusedControl = activeDetails && captureControl(activeDetails, active);
+    const focusedJump = active.matches('[data-subagent-jump]');
+    const focusedSteer = active.closest('[data-steer-job]');
+    const focusedSteerInput = focusedSteer && active.matches('textarea');
+    const selection = focusedSteerInput && [active.selectionStart, active.selectionEnd, active.selectionDirection];
     jobsContainer.innerHTML = jobs.length
       ? `<div class="jobs-list">${jobs.map((job) => renderJob(job, now)).join('')}</div>`
       : '<p class="empty">所选会话范围内暂无执行记录</p>';
 
     if (focusedId) {
-      const job = [...jobsContainer.querySelectorAll('.job')].find((item) => item.dataset.jobId === focusedId);
+      const job = jobCard(focusedId);
       const details = [...(job?.querySelectorAll('.job-details') || [])].find((item) => item.dataset.sectionKey === focusedSection);
-      const copyTarget = focusedCopy >= 0 && details?.querySelectorAll(markdownCopyControl)[focusedCopy];
-      const focusTarget = focusedSection
-        ? copyTarget || details?.querySelector(focusedControl)
-        : job?.querySelector('.job-top button');
-      focusTarget?.focus({ preventScroll: true });
+      if (focusedSection) restoreControl(details, focusedControl);
+      else if (focusedSteer) {
+        const input = job?.querySelector('[data-steer-job] textarea');
+        if (input) {
+          input.focus({ preventScroll: true });
+          if (selection) input.setSelectionRange(...selection);
+        }
+      } else job?.querySelector(focusedJump ? '[data-subagent-jump]' : '.job-top > button')
+        ?.focus({ preventScroll: true });
     }
   }
 
-  async function refresh() {
+  function captureControl(container, control) {
+    const selectors = ['summary', '[data-view-toggle]', '[data-subagent-refresh]', markdownCopyControl, 'a'];
+    const selector = selectors.find((value) => control.matches(value));
+    return selector ? [selector, [...container.querySelectorAll(selector)].indexOf(control)] : null;
+  }
+
+  function restoreControl(container, target) {
+    if (!container || !target) return;
+    const [selector, index] = target;
+    container.querySelectorAll(selector)[index]?.focus({ preventScroll: true });
+  }
+
+  async function refresh({ refreshSubagentDetails = false } = {}) {
     if (document.hidden) return;
     const id = ++refreshId;
     const revision = settingsRevision;
@@ -1120,6 +1418,9 @@
         renderConfig(data.settings, data.codex_local);
       }
       renderJobs(data);
+      for (const item of jobsContainer.querySelectorAll('[data-subagent-id]')) {
+        void loadSubagent(item, { poll: !refreshSubagentDetails, force: refreshSubagentDetails });
+      }
       if (data.updated_at) {
         updated.dateTime = data.updated_at;
         updated.textContent = '更新于 ' + new Date(data.updated_at).toLocaleTimeString('zh-CN', {
@@ -1134,15 +1435,64 @@
     }
   }
 
-  async function changeJobs(args) {
+  async function changeJobs(args, onSuccess) {
     showError(jobsError, '');
     try {
-      await request('/api/job-action', args);
+      // The sidecar SDK decodes HTTP chunks individually. ASCII escapes keep
+      // multibyte characters intact even when the request crosses a chunk boundary.
+      const body = JSON.stringify(args).replace(/[^\x00-\x7f]/g, (character) =>
+        '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'));
+      await request('/api/job-action', undefined, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+      });
+      onSuccess?.();
       await refresh();
     } catch (err) {
       showError(jobsError, '操作失败 · ' + err.message);
     }
   }
+
+  jobsContainer.addEventListener('compositionstart', (event) => {
+    if (event.target.closest('[data-steer-job]')) composingSteer = event.target;
+  });
+  jobsContainer.addEventListener('compositionend', () => { composingSteer = null; });
+  jobsContainer.addEventListener('focusout', (event) => {
+    if (event.target === composingSteer) composingSteer = null;
+  });
+
+  jobsContainer.addEventListener('input', (event) => {
+    const form = event.target.closest('[data-steer-job]');
+    if (!form) return;
+    const jobId = form.dataset.steerJob;
+    if (event.target.value) steerDrafts.set(jobId, event.target.value);
+    else steerDrafts.delete(jobId);
+    updateSteerButton(form);
+  });
+
+  jobsContainer.addEventListener('submit', async (event) => {
+    const form = event.target.closest('[data-steer-job]');
+    if (!form) return;
+    event.preventDefault();
+    const jobId = form.dataset.steerJob;
+    const draft = form.querySelector('textarea').value;
+    const prompt = draft.trim();
+    if (!prompt || pendingSteers.has(jobId)) return;
+    steerDrafts.set(jobId, draft);
+    const currentForm = () => jobCard(jobId)?.querySelector('[data-steer-job]');
+    pendingSteers.add(jobId);
+    updateSteerButton(form);
+    await changeJobs({ action: 'steer', job_id: jobId, prompt }, () => {
+      if (steerDrafts.get(jobId) !== draft) return;
+      steerDrafts.delete(jobId);
+      const input = currentForm()?.querySelector('textarea');
+      if (input) input.value = '';
+    });
+    pendingSteers.delete(jobId);
+    const shown = currentForm();
+    if (shown) updateSteerButton(shown);
+  });
 
   async function copyText(text, button) {
     try {
@@ -1187,7 +1537,28 @@
   jobsContainer.addEventListener('toggle', (event) => {
     const details = event.target;
     if (!details.matches('.job-details')) return;
+    const key = details.dataset.sectionKey;
+    const wasOpen = openSections.has(key);
     rememberOpen(details);
+    if (details.dataset.section === 'subagents') {
+      for (const item of details.querySelectorAll('[data-subagent-id]')) {
+        if (!details.open) stopSubagentRequest(item.dataset.sectionKey);
+        else if (!wasOpen && item.open) {
+          showSubagentBody(item);
+          void loadSubagent(item);
+        }
+      }
+      return;
+    }
+    if (details.dataset.section === 'subagent') {
+      if (!details.open) stopSubagentRequest(key);
+      else if (subagentIsOpen(details)) {
+        showSubagentBody(details);
+        const entry = subagentDetails.get(key);
+        if (!wasOpen || (!entry?.detail && !entry?.error)) void loadSubagent(details);
+      }
+      return;
+    }
     if (!details.open) return;
     const body = details.querySelector('.section-body');
     if (body.hasChildNodes()) return;
@@ -1198,21 +1569,50 @@
   jobsContainer.addEventListener('click', async (event) => {
     const button = event.target.closest('button');
     if (!button) return;
-    if (button.hasAttribute('data-view-toggle')) {
+    if (button.hasAttribute('data-subagent-jump')) {
+      const group = button.closest('.job')?.querySelector('[data-section="subagents"]');
+      if (!group) return;
+      group.open = true;
+      const summary = group.querySelector('summary');
+      summary.focus({ preventScroll: true });
+      summary.scrollIntoView({ block: 'nearest' });
+    } else if (button.hasAttribute('data-subagent-refresh')) {
+      await loadSubagent(button.closest('[data-subagent-id]'), { force: true });
+    } else if (button.hasAttribute('data-view-toggle')) {
       const details = button.closest('.job-details');
-      const job = latestJobs.find((item) => item.job_id === details.closest('.job').dataset.jobId);
-      if (!job) return;
-      const key = details.dataset.sectionKey;
+      const markdown = button.closest('.subagent-markdown');
+      let key = details.dataset.sectionKey;
+      let text;
+      let emptyMessage;
+      if (markdown) {
+        const detail = subagentDetails.get(key)?.detail;
+        if (!detail) return;
+        const part = markdown.dataset.part;
+        key += `:${part}`;
+        text = detail[part];
+        emptyMessage = subagentMarkdownOptions(part, detail).emptyMessage;
+      } else {
+        const job = latestJobs.find((item) => item.job_id === details.closest('.job').dataset.jobId);
+        if (!job) return;
+        text = sectionText(job, details.dataset.section);
+      }
       const mode = viewModes.get(key) === 'source' ? 'preview' : 'source';
       viewModes.set(key, mode);
-      details.querySelector('.md-content').innerHTML = renderMarkdownContent(sectionText(job, details.dataset.section), mode);
+      (markdown || details).querySelector('.md-content').innerHTML = renderMarkdownContent(text, mode, emptyMessage);
       button.textContent = mode === 'source' ? '预览' : '源码';
     } else if (button.dataset.cancel) {
+      const jobId = button.dataset.cancel;
+      if (pendingCancels.has(jobId)) return;
+      pendingCancels.add(jobId);
       button.disabled = true;
       button.textContent = '正在终止…';
-      await changeJobs({ action: 'cancel', job_id: button.dataset.cancel });
-      button.disabled = false;
-      button.textContent = '终止任务';
+      await changeJobs({ action: 'cancel', job_id: jobId });
+      pendingCancels.delete(jobId);
+      const shown = jobCard(jobId)?.querySelector('[data-cancel]');
+      if (shown) {
+        shown.disabled = false;
+        shown.textContent = '终止任务';
+      }
     } else if (button.dataset.resume || button.matches(markdownCopyControl)) {
       showError(jobsError, '');
       try {
@@ -1236,11 +1636,15 @@
       btnAddModel.click();
     }
   });
-  for (const tab of effortTabs) {
-    tab.addEventListener('click', () => savePatch({ reasoning_effort: tab.dataset.effort }));
+  for (const [tabs, field] of [[effortTabs, 'reasoning_effort'], [subagentEffortTabs, 'subagent_reasoning_effort']]) {
+    tabs.addEventListener('click', (event) => {
+      const button = event.target.closest('button[data-effort]');
+      if (button && !button.disabled) savePatch({ [field]: button.dataset.effort });
+    });
   }
   selSubagent.addEventListener('change', () => savePatch({ subagent_policy: selSubagent.value }));
   selThreads.addEventListener('change', () => savePatch({ max_threads: selThreads.value }));
+  selSubagentModel.addEventListener('change', () => savePatch({ subagent_model: selSubagentModel.value }));
   selSandbox.addEventListener('change', () => savePatch({ sandbox: selSandbox.value }));
   selAutoReview.addEventListener('change', () => savePatch({ auto_review: selAutoReview.value === 'true' }));
   $('btn-save-advanced').addEventListener('click', () => savePatch({
@@ -1249,9 +1653,12 @@
   }));
   $('btn-refresh').addEventListener('click', () => {
     lastConfigKey = '';
-    refresh();
+    refresh({ refreshSubagentDetails: true });
   });
   function showJobPage(scope, page) {
+    if (scope !== jobScope || page !== jobPage) {
+      for (const key of subagentDetails.keys()) stopSubagentRequest(key);
+    }
     jobScope = scope;
     jobPage = page;
     btnClear.disabled = btnPrev.disabled = btnNext.disabled = true;
@@ -1267,7 +1674,9 @@
     changeJobs({ action: 'clear', conversation_id: conv });
   });
 
-  document.addEventListener('visibilitychange', refresh);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refresh();
+  });
   refresh();
   setInterval(refresh, POLL_MS);
 })();

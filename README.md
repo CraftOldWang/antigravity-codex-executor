@@ -22,18 +22,20 @@
    - 启用插件后，自动加载协作规则（`rules/AGENTS.md`）、MCP Server 与右侧 Sidecar 面板：Antigravity 自动切换为“只读调研 → 出方案 → 确认后委派 Codex 执行 → 验收 Diff”的协作模式。
    - 不想用时直接在插件管理页关闭，即刻恢复 Antigravity 原生自行改代码模式。
 2. **右侧常驻可视化 Sidecar 面板（0 Token 消耗）**
-   - **独立配置台**：支持从本地缓存/配置探测可选模型并支持手动添加自定义模型（如 `gpt-6.2-astra`、`gpt-6.2-sol` 等）、切换 Thinking Effort（`minimal / low / medium / high / xhigh`）、选择 4 档子代理策略（`auto / prefer / off / default`）、设置 `max_threads` 与沙箱模式。
+   - **独立配置台**可分别设置父任务和子代理的模型与推理强度，支持自定义模型、子代理策略（`auto / prefer / off / default`）、`max_threads` 和沙箱模式。
    - **零侵入设计**：所有面板配置均保存在插件自身的 `.data/settings.json` 中，**绝不修改你的 `~/.codex/config.toml`**。
    - **自动审批（Auto-review）**：`auto_review` 默认关闭，可在面板或 `codex_info.set_defaults` 中设置，也可通过 `codex` 单次覆盖。Codex Guardian 仅处理 `workspace-write` 下执行和续跑的审批请求。任务卡片标题区显示模型、推理强度和沙箱，并在 Guardian 生效时显示 Auto-review。
-3. **告别 `codex exec` 黑盒（实时监控 + 无缝接管）**
+3. **实时监控与任务控制**
    - 侧边栏每 1.5 秒本地轮询（不消耗任何模型 Token），实时展示 Codex 正在运行的 Shell 命令及退出码、修改的文件列表、`git diff --stat`、最终摘要。
-   - 支持直接在面板里**终止正在运行的任务**，或**一键复制 `codex -C "..." resume <session_id>` 命令**，随时在终端打开 Codex TUI 接管会话。
+   - 在运行中的任务卡片上点击**追加指令**或**终止任务**。也可复制 `codex -C "..." resume <session_id>`，在终端接管会话。
 4. **MCP 工具（零依赖 Node.js 实现）**
    - `codex`：统一执行入口（支持新建任务、传 `session_id` 多轮续跑、`mode: "review"` 代码审查；自动继承侧边栏配置，也支持单次传参覆盖）。
-   - `codex_job`：按需查询状态（`status`）、取消任务（`cancel`）或查看列表（`list`，支持 `scope` 和 `limit`）。如果初次调用使用 `wait_seconds: 0` 或正数上限并提前返回，可用 `wait` 等待任务完成。运行中可查看 `steps` 和 `idle_seconds`。任务失败后可用 `detail: "full"` 查看诊断，运行中请使用默认的简洁响应。
+   - `codex_job` 支持 `list`（可设 `scope` 和 `limit`）、`status`、`steer`、`cancel` 和 `wait`。用 `codex_job(action="steer", job_id="...", prompt="优先检查取消逻辑")` 给当前轮次追加指令，确认送达后立即返回。任务提前返回时可用 `wait`，失败后用 `detail: "full"` 查看诊断。
    - `codex_info`：检查 CLI 状态和有效默认配置；通过 `include` 按需获取 `models`、`subagents` 或 `diagnostics`，通过 `set_defaults` 更新面板默认配置。
 
-`mcp_config.json` 设置了 `timeoutSeconds: -1` 和 `tools.codex.background: "always"`。`codex` 作为 Antigravity 原生后台任务运行，默认等待完成（`wait_seconds: -1`）。主代理可以并行发起多个独立任务，也可以结束当前轮次，任务完成后 Antigravity 会自动唤醒主代理。默认流程无需反复调用 `codex_job(action="wait")`。
+`codex` 默认在后台等待完成（`wait_seconds: -1`）。追加指令无需重启任务，完成后原调用会自动唤醒 Antigravity。
+
+每个任务独占一个 `codex app-server` 进程。取消时先发送 `turn/interrupt`，等待最多 5 秒收取最终状态和用量，失败或超时再终止进程树。CLI 0.177.3 的托管工作树（`worktree: true`）和指定 `profile` 的任务走 `codex exec` 兼容路径，只支持进程终止，无法追加指令。
 
 ## 前置要求
 
@@ -41,15 +43,25 @@
 - **Node.js >= 20**
 - 本地已安装并完成认证的 **OpenAI Codex CLI**（`@openai/codex`，确保终端可执行 `codex --version`）
 
-### Antigravity CLI Worker
+## 模型与推理强度
 
-Windows 上默认使用 WSL2 的 `Ubuntu` 发行版和该发行版用户的 `~/.local/bin/agy`。首次在这套 WSL 内启动 `agy` 完成 Google 登录。Linux 或 macOS 从 `PATH` 查找 `agy`，可通过 `AGY_BIN` 指定可执行文件。
+常规任务使用 `gpt-6.2-sol`，推理强度选 `medium`，需要深入分析时选 `high`。复杂、多模块或需协调多个子代理的任务使用 `gpt-6.3-astra`，按复杂度选 `medium` 或 `high`。如果模型支持且任务需要，也可以用 `max`、`ultra` 或 `persistent`。
 
-Windows 可在插件的 MCP 环境里设置 `AGY_WSL_DISTRO` 和 `AGY_WSL_BIN`，分别选择发行版和 Linux 侧的可执行文件。Windows 工作区路径通过 WSL 转换。同一账号可使用多个任务和会话。多个账号可以使用分别登录的发行版。
+在允许委派的复杂任务中，`codex` 调用可使用以下设置。子任务需要深入分析时可将 `subagent_reasoning_effort` 改为 `high`。
 
-在侧边栏选择 `hydrogen`，或向 `codex` 传入 `model: "hydrogen"`、`cwd` 和 `prompt`。Windows 上通过 WSL2 运行 `agy --sandbox`。默认推理强度为 `xhigh`，传入 `minimal` 也使用 `xhigh`。可选 `low / medium / high / xhigh`，也可直接指定 `gemini-4-hydrogen-<档位>`。同时指定档位和推理强度时，以显式推理强度为准。
+```json
+{
+  "model": "gpt-6.3-astra",
+  "reasoning_effort": "high",
+  "subagent_policy": "prefer",
+  "subagent_model": "gpt-6.2-sol",
+  "subagent_reasoning_effort": "medium"
+}
+```
 
-默认沙箱 `workspace-write` 对应 `--mode accept-edits`。`read-only` 对应 `--mode plan`。Hydrogen 拒绝 `danger-full-access`。原生 `mode: "review"` 仅供 Codex 使用，Hydrogen 审查请使用 `mode: "exec"` 和 `sandbox: "read-only"`。用 `codex_job` 查询任务，用 `session_id` 续跑时可省略模型，插件会沿用原会话的 worker。
+插件从 `~/.codex/models_cache.json` 读取各模型的推理档位。调用 `codex_info` 并传入 `include: ["models"]`，可在 `models.model_capabilities[slug]` 中查看模型的 `default_effort`、`levels`（每项含 `effort` 和 `description`）和 `visibility`。`reasoning_effort` 和 `subagent_reasoning_effort` 接受符合安全格式的自定义档位。
+
+省略 `reasoning_effort`、`subagent_model` 或 `subagent_reasoning_effort` 会继承侧栏设置，传 `""` 会把相应设置交给 Codex。可在侧栏或用 `codex_info.set_defaults` 更新默认值，并在 `effective_defaults` 中查看。`auto`、`prefer` 和 `default` 策略通过 Codex 原生的 `agents.default_subagent_model` 和 `agents.default_subagent_reasoning_effort` 为内置子代理指定默认值。任务快照的 `effective_config` 记录所选设置。
 
 ## 快速安装
 
@@ -78,6 +90,9 @@ codex-executor/
 ├── assets/logo.svg                  # 插件图标
 ├── server/
 │   ├── codex-shared.mjs             # 共享配置、Codex 环境只读探测与磁盘任务存储
+│   ├── codex-app-server-client.mjs  # stdio JSON-RPC 客户端
+│   ├── codex-app-server-turn.mjs    # 线程、轮次和用量统计
+│   ├── codex-job-control.mjs        # 面板与 MCP 之间的任务控制
 │   └── codex-mcp-server.mjs         # 零依赖 3 工具 Stdio MCP Server
 ├── sidecars/panel/
 │   ├── sidecar.json                 # Sidecar 侧边栏声明 (AUX_PANE)

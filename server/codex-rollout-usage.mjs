@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
-function findRollout(directory, suffix) {
+export function findRollout(directory, suffix) {
   let entries;
   try {
     entries = fs.readdirSync(directory, { withFileTypes: true });
@@ -22,7 +22,7 @@ function findRollout(directory, suffix) {
   return null;
 }
 
-function* rolloutLines(file) {
+export function* rolloutLines(file) {
   const fd = fs.openSync(file, "r");
   try {
     const buffer = Buffer.alloc(64 * 1024);
@@ -41,7 +41,7 @@ function* rolloutLines(file) {
   }
 }
 
-function tokens(value) {
+export function rolloutTokens(value) {
   if (!Number.isSafeInteger(value?.input_tokens) || value.input_tokens < 0 ||
       !Number.isSafeInteger(value.output_tokens) || value.output_tokens < 0) return null;
   const cached = value.cached_input_tokens ?? 0;
@@ -76,9 +76,9 @@ function extractTurnUsage(file, job) {
     const time = timestamp(record.timestamp);
     if (data.turn_id) activeTurn = data.turn_id;
     const owner = activeTurn;
-    const total = type === "token_count" && tokens(data.info?.total_token_usage);
+    const total = type === "token_count" && rolloutTokens(data.info?.total_token_usage);
     if (type === "token_usage_record" && job.turn_id && data.turn_id === job.turn_id) {
-      turnUsage = tokens(data.turn_token_usage) || turnUsage;
+      turnUsage = rolloutTokens(data.turn_token_usage) || turnUsage;
       continue;
     }
     if (time < start) {
@@ -93,7 +93,7 @@ function extractTurnUsage(file, job) {
     if (total) previousTotal = total;
     if (owner && (targetTurn ? owner !== targetTurn : earlierTurns.has(owner))) continue;
     targetTurn ||= owner;
-    if (type === "token_usage_record") turnUsage = tokens(data.turn_token_usage) || turnUsage;
+    if (type === "token_usage_record") turnUsage = rolloutTokens(data.turn_token_usage) || turnUsage;
     if (total) {
       if (!baseline && (job.kind === "resume" || priorActivity)) missingDelta = true;
       countedUsage ??= { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 };

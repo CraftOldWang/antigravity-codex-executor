@@ -105,9 +105,33 @@ test("sidecar cancellation and interrupted-job detection persist turn usage and 
   assert.deepEqual(disk.usage, expected);
 });
 
-test("built-in model suggestions include the current models and preserve custom settings", async t => {
+test("missing cache falls back to Codex suggestions and ignores retired settings", async t => {
   const db = await store(t);
-  assert.deepEqual(db.inspectCodexEnvironment().available_models, ["gpt-6.2-astra", "gpt-6.2-sol", "hydrogen"]);
-  db.savePluginSettings({ add_custom_model: "team-model" });
-  assert.deepEqual(db.inspectCodexEnvironment().available_models, ["team-model", "gpt-6.2-astra", "gpt-6.2-sol", "hydrogen"]);
+  const env = db.inspectCodexEnvironment();
+  for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
+    assert.ok(env.available_models.includes(model));
+  }
+  assert.deepEqual(env.model_capabilities, {});
+  assert.deepEqual(env.reasoning_efforts, ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+  for (const model of ["hydrogen", "gemini-4-hydrogen-high", "gemini-4-hydrogen-future"]) {
+    const contents = JSON.stringify({ model, custom_models: [model, "team-model"], reasoning_effort: "persistent" });
+    fs.writeFileSync(db.SETTINGS_FILE, contents);
+    assert.equal(db.readPluginSettings().model, "");
+    assert.deepEqual(db.inspectCodexEnvironment().available_models, ["team-model", ...env.available_models]);
+    assert.equal(fs.readFileSync(db.SETTINGS_FILE, "utf8"), contents);
+    assert.equal(db.savePluginSettings({ profile: "work" }).reasoning_effort, "persistent");
+  }
+});
+
+test("history reads legacy snapshots without updating stale jobs or cancelling their PIDs", async t => {
+  const db = await store(t);
+  for (const [i, marker] of [{ worker: "agy", kind: "exec" }, { kind: "agy" }].entries()) {
+    const job = { job_id: id(i), session_id: "old", status: "running", pid: 2147483647, ...marker };
+    db.writeJobSnapshot(job);
+    const file = path.join(db.JOBS_DIR, id(i) + ".json");
+    const before = fs.readFileSync(file, "utf8");
+    assert.deepEqual(db.readJobPage({ scope: "all" }).jobs.find((row) => row.job_id === id(i)), job);
+    db.requestJobCancel(id(i));
+    assert.equal(fs.readFileSync(file, "utf8"), before);
+  }
 });

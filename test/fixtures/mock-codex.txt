@@ -1,0 +1,198 @@
+import fs from "node:fs";
+import { createInterface } from "node:readline";
+
+const argv = process.argv.slice(2);
+const { CODEX_EXECUTOR_MOCK_LOG: log, CODEX_EXECUTOR_MOCK_SCENARIO: scenario } = process.env;
+const record = (event) => fs.appendFileSync(log, JSON.stringify({ pid: process.pid, ...event }) + "\n");
+const emit = (event) => console.log(JSON.stringify(event));
+
+if (argv[0] === "--version") {
+  console.log("codex-cli 0.177.3");
+} else if (argv.includes("app-server")) {
+  await runAppServer();
+} else {
+  const prompt = fs.readFileSync(0, "utf8");
+  const output = argv[argv.indexOf("-o") + 1];
+  fs.writeFileSync(output, JSON.stringify({ argv, prompt }));
+  emit({ type: "thread.started", thread_id: "mock-session" });
+  emit({ type: "turn.completed", usage: { input_tokens: 3, output_tokens: 2 } });
+}
+
+function tokens(inputTokens, cachedInputTokens, outputTokens) {
+  return {
+    totalTokens: inputTokens + outputTokens, inputTokens, cachedInputTokens, outputTokens,
+    cacheWriteInputTokens: 0, reasoningOutputTokens: 0,
+  };
+}
+
+async function runAppServer() {
+  record({ argv });
+  let phase = "new";
+  let threadId = "mock-session";
+  const turnId = "current-turn";
+  let currentTurn = null;
+  let gate;
+  const answer = (id, result) => emit({ id, result });
+  const reject = (id, message) => emit({ id, error: { code: -32602, message } });
+  const notify = (method, params) => emit({ method, params: { threadId, turnId, ...params } });
+  const item = (type, fields, status = "completed") => notify("item/" + status, {
+    item: { id: type, type, ...fields },
+    [status + "AtMs"]: Date.now(),
+  });
+  const usage = (total, last = total, usageTurn = turnId) => notify("thread/tokenUsage/updated", {
+    turnId: usageTurn,
+    tokenUsage: { total, last, modelContextWindow: 400000 },
+  });
+  const collab = (tool, receiverThreadIds, agentsStates, status = "completed") => item("collabAgentToolCall", {
+    id: tool, tool, receiverThreadIds, agentsStates, senderThreadId: threadId,
+    status: status === "started" ? "inProgress" : "completed",
+    model: null, reasoningEffort: null, prompt: null,
+  }, status);
+  const activity = (kind) => item("subAgentActivity", {
+    kind, agentThreadId: "child-a", agentPath: "/root/solver",
+    model: kind === "started" ? "mock-child-model" : null,
+    reasoningEffort: kind === "started" ? "medium" : null,
+  });
+  const complete = (status) => {
+    clearInterval(gate);
+    notify("turn/completed", { turn: { ...currentTurn, status } });
+    currentTurn = null;
+  };
+  const finish = (method) => {
+    if (method === "review/start") {
+      item("exitedReviewMode", { review: "Mock review findings" });
+    } else {
+      item("agentMessage", {
+        text: "Mock final answer\nSecond line", phase: "final_answer",
+        moderation: null, memoryCitation: null, delivery: null, questions: null,
+      });
+    }
+    complete("completed");
+  };
+
+  const lines = createInterface({ input: process.stdin });
+  lines.on("close", () => clearInterval(gate));
+  for await (const rawLine of lines) {
+    const request = JSON.parse(rawLine);
+    const { id, method, params = {} } = request;
+    record({ request });
+
+    if (method === "initialize" && phase === "new") {
+      phase = "initialized";
+      answer(id, {
+        userAgent: "codex-cli/0.177.3",
+        codexHome: process.env.CODEX_HOME,
+        platformFamily: process.platform === "win32" ? "windows" : "unix",
+        platformOs: process.platform,
+      });
+    } else if (method === "initialized" && phase === "initialized") {
+      phase = "ready";
+    } else if (phase !== "ready") {
+      reject(id, "initialize and initialized are required");
+    } else if (method === "thread/list") {
+      answer(id, {
+        data: [{ id: "mock-last", cwd: process.cwd(), turns: [] }],
+        readStates: null, nextCursor: null, backwardsCursor: null,
+      });
+    } else if (method === "thread/start" || method === "thread/resume") {
+      threadId = params.threadId || "mock-session";
+      emit({ method: "thread/started", params: { thread: { id: threadId } } });
+      answer(id, { thread: { id: threadId, cwd: process.cwd(), turns: [] } });
+      if (scenario === "usage-with-baseline") {
+        usage(tokens(100, 40, 20), tokens(25, 3, 2), "prior-turn");
+      }
+    } else if (method === "turn/start" || method === "review/start") {
+      currentTurn = {
+        id: turnId, items: [], itemsView: "full", status: "inProgress", error: null,
+        rootTurnId: turnId, clientTurnId: null, startedAt: null, completedAt: null, durationMs: null,
+      };
+      answer(id, { turn: currentTurn, ...(method === "review/start" ? { reviewThreadId: threadId } : {}) });
+      emit({ method: "turn/started", params: { threadId, turn: currentTurn } });
+      if (scenario === "review-error") {
+        notify("error", { error: { message: "Unknown base branch" }, willRetry: false });
+        continue;
+      }
+      if (scenario === "failed") {
+        currentTurn.error = { message: "Turn failed in mock" };
+        complete("failed");
+        continue;
+      }
+      if (scenario === "disconnect") process.exit(0);
+      if (scenario.startsWith("usage-")) {
+        usage(tokens(108, 43, 22), tokens(8, 3, 2));
+        usage(tokens(113, 45, 26), tokens(5, 2, 4));
+      } else if (scenario === "interrupt" || scenario === "unresponsive") {
+        usage(tokens(13, 4, 2), tokens(13, 4, 2));
+        continue;
+      } else {
+        usage(tokens(3, 0, 2));
+      }
+      if (scenario === "live") {
+        emit({ method: "thread/started", params: { thread: { id: "child-a" } } });
+        notify("turn/completed", { threadId: "child-a", turn: { ...currentTurn, status: "failed" } });
+        notify("turn/completed", { turnId: "other", turn: { id: "other", status: "failed" } });
+        item("agentMessage", {
+          text: "Working", phase: "commentary",
+          moderation: null, memoryCitation: null, delivery: null, questions: null,
+        });
+        item("commandExecution", { command: "node --version", status: "inProgress", exitCode: null }, "started");
+        item("commandExecution", {
+          command: "node --version", cwd: process.cwd(), pluginId: null, scriptPath: null,
+          processId: null, source: "agent", status: "completed", commandActions: [],
+          aggregatedOutput: "v24.0.0", exitCode: 0, durationMs: 3,
+        });
+        item("fileChange", { changes: [{ path: "test.mjs", kind: { type: "add" }, diff: "" }], status: "completed" });
+        const reviewEvent = {
+          reviewId: "mock-review", targetItemId: "mcpToolCall", startedAtMs: Date.now(),
+          action: {
+            type: "mcpToolCall", server: "mock-mcp", toolName: "read", connectorId: null,
+            connectorName: null, toolTitle: null,
+          },
+          review: { status: "inProgress", riskLevel: null, userAuthorization: null, rationale: null },
+        };
+        notify("item/autoApprovalReview/started", reviewEvent);
+        notify("item/autoApprovalReview/completed", {
+          ...reviewEvent, completedAtMs: Date.now(), decisionSource: "agent",
+          review: { ...reviewEvent.review, status: "approved", riskLevel: "low" },
+        });
+        item("mcpToolCall", {
+          server: "mock-mcp", tool: "read", status: "completed", arguments: {}, result: {
+            content: [{ type: "text", text: "Mock tool response" }], structuredContent: null, _meta: null,
+          },
+          mcpAppUi: null, environmentId: null, appContext: null, pluginId: null,
+          readOnlyHint: true, error: null, durationMs: 2,
+        });
+        activity("started");
+        collab("spawnAgent", ["child-b"], {});
+        collab("wait", ["child-b"], { "child-b": { status: "running", message: null } }, "started");
+        gate = setInterval(() => {
+          if (!fs.existsSync("finish")) return;
+          activity("completed");
+          collab("wait", ["child-b"], {
+            "child-b": { status: "errored", message: "test error" },
+          });
+          finish(method);
+        }, 25);
+      } else {
+        finish(method);
+      }
+    } else if (method === "turn/steer") {
+      if (params.input[0]?.text === "reject") {
+        reject(id, "Mock steering rejected");
+        continue;
+      }
+      if (currentTurn?.id !== params.expectedTurnId || params.threadId !== threadId) {
+        reject(id, "Cannot steer an inactive turn");
+      } else {
+        answer(id, { turnId });
+      }
+    } else if (method === "turn/interrupt") {
+      if (scenario === "unresponsive") continue;
+      answer(id, {});
+      usage(tokens(17, 6, 4), tokens(4, 2, 2));
+      complete("interrupted");
+    } else {
+      reject(id, "Unexpected request: " + method);
+    }
+  }
+}
